@@ -1,0 +1,7 @@
+.aider*
+.DS_Store
+Thumbs.db
+*.pem
+*.key
+wallet*.json
+*.zip

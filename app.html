@@ -1,0 +1,725 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Scrumple — Scruple Wallet</title>
+  <link rel="stylesheet" href="app.css" />
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <img src="icons/icon-48.png" alt="Scrumple" class="logo" width="44" height="44" />
+        <div>
+          <h1>Scrumple</h1>
+          <span class="sub">Scruple Wallet · SQIsign Round-3 · window.scruple</span>
+        </div>
+      </div>
+      <div class="top-actions">
+        <span id="rpc-badge" class="pill pill-off">offline</span>
+        <button id="lock-btn" type="button" class="ghost-btn hidden">Lock</button>
+      </div>
+    </header>
+
+    <!-- 1. ONBOARDING -->
+    <section id="view-onboard" class="panel hidden">
+      <div class="hero">
+        <h2>Set Up Your Scruple Wallet</h2>
+        <p class="muted">Create a new post-quantum SQIsign wallet or import your 24-word Scruple recovery phrase.</p>
+      </div>
+
+      <div class="tabs tabs-3">
+        <button type="button" class="tab active" data-onboard-tab="create">Create New</button>
+        <button type="button" class="tab" data-onboard-tab="import">Import 24 Words</button>
+        <button type="button" class="tab" data-onboard-tab="walletjson">Import wallet.json</button>
+      </div>
+
+      <form id="create-form">
+        <label class="field">
+          <span>Network</span>
+          <select id="create-network">
+            <option value="devnet">Devnet (dxsl1...)</option>
+            <option value="testnet">Testnet (txsl1...)</option>
+            <option value="mainnet">Mainnet (xsl1...)</option>
+          </select>
+        </label>
+        <div class="grid-2">
+          <label class="field">
+            <span>Vault Passphrase (min 4 chars)</span>
+            <div class="pw-wrap">
+              <input id="create-pass" type="password" placeholder="Argon2id + ChaCha20-Poly1305" required />
+              <button type="button" class="pw-toggle" data-target="create-pass" aria-label="Show password">Show</button>
+            </div>
+          </label>
+          <label class="field">
+            <span>Confirm Passphrase</span>
+            <div class="pw-wrap">
+              <input id="create-pass-confirm" type="password" placeholder="Re-enter passphrase" required />
+              <button type="button" class="pw-toggle" data-target="create-pass-confirm" aria-label="Show password">Show</button>
+            </div>
+          </label>
+        </div>
+
+        <details class="adv-details">
+          <summary>Advanced: Bring-Your-Own-Entropy (BYOE)</summary>
+          <div class="adv-body">
+            <label class="field">
+              <span>Entropy Source</span>
+              <select id="byoe-mode">
+                <option value="">Browser CSPRNG (default)</option>
+                <option value="0">Dice Rolls (scruple-byoe-dice-v1)</option>
+                <option value="1">Coin Flips (scruple-byoe-coins-v1)</option>
+                <option value="2">Hex String (scruple-byoe-hex-v1)</option>
+                <option value="3">Custom Text (scruple-byoe-text-v1)</option>
+              </select>
+            </label>
+            <label class="field hidden" id="byoe-input-wrap">
+              <span>Entropy Input</span>
+              <input id="byoe-input" type="text" placeholder="e.g. 1642531624512346..." spellcheck="false" />
+            </label>
+          </div>
+        </details>
+
+        <button type="submit" class="primary-btn">Create Wallet</button>
+      </form>
+
+      <form id="import-form" class="hidden">
+        <label class="field">
+          <span>Network</span>
+          <select id="import-network">
+            <option value="devnet">Devnet (dxsl1...)</option>
+            <option value="testnet">Testnet (txsl1...)</option>
+            <option value="mainnet">Mainnet (xsl1...)</option>
+          </select>
+        </label>
+        <div class="grid-2">
+          <label class="field">
+            <span>New Vault Passphrase</span>
+            <div class="pw-wrap">
+              <input id="import-pass" type="password" placeholder="Argon2id + ChaCha20-Poly1305" required />
+              <button type="button" class="pw-toggle" data-target="import-pass" aria-label="Show password">Show</button>
+            </div>
+          </label>
+          <label class="field">
+            <span>Confirm Passphrase</span>
+            <div class="pw-wrap">
+              <input id="import-pass-confirm" type="password" placeholder="Re-enter passphrase" required />
+              <button type="button" class="pw-toggle" data-target="import-pass-confirm" aria-label="Show password">Show</button>
+            </div>
+          </label>
+        </div>
+        <div class="field">
+          <span>24-Word BIP-39 Recovery Phrase (paste all 24 words into #1 or type each word)</span>
+          <div id="import-grid" class="import-grid"></div>
+        </div>
+        <button type="submit" class="primary-btn">Import &amp; Recover Wallet</button>
+      </form>
+
+      <form id="walletjson-form" class="hidden">
+        <div class="grid-2">
+          <label class="field">
+            <span>Network</span>
+            <select id="wj-network">
+              <option value="devnet">Devnet (dxsl1...)</option>
+              <option value="testnet">Testnet (txsl1...)</option>
+              <option value="mainnet">Mainnet (xsl1...)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Select Scruple wallet.json</span>
+            <input id="wj-file" type="file" accept=".json,application/json" required />
+          </label>
+        </div>
+        <label id="wj-filepass-wrap" class="field hidden">
+          <span>Existing wallet.json Passphrase</span>
+          <div class="pw-wrap">
+            <input id="wj-filepass" type="password" placeholder="Passphrase used to encrypt wallet.json" />
+            <button type="button" class="pw-toggle" data-target="wj-filepass">Show</button>
+          </div>
+        </label>
+        <div class="grid-2">
+          <label class="field">
+            <span>New Extension Vault Passphrase</span>
+            <div class="pw-wrap">
+              <input id="wj-pass" type="password" placeholder="Argon2id + ChaCha20-Poly1305" required />
+              <button type="button" class="pw-toggle" data-target="wj-pass">Show</button>
+            </div>
+          </label>
+          <label class="field">
+            <span>Confirm Passphrase</span>
+            <div class="pw-wrap">
+              <input id="wj-pass-confirm" type="password" placeholder="Re-enter passphrase" required />
+              <button type="button" class="pw-toggle" data-target="wj-pass-confirm">Show</button>
+            </div>
+          </label>
+        </div>
+        <button type="submit" class="primary-btn">Import wallet.json</button>
+      </form>
+    </section>
+
+    <!-- 2. BACKUP 24-WORD GRID -->
+    <section id="view-backup" class="panel hidden">
+      <div class="hero">
+        <h2>Save Your 24-Word Recovery Phrase</h2>
+        <p class="muted">Write these 24 words down offline. Copying to the clipboard is disabled to protect against clipboard sniffers.</p>
+      </div>
+      <div id="backup-grid" class="word-grid"></div>
+      <div class="btn-row">
+        <button id="done-backup-btn" type="button" class="primary-btn">I saved my recovery phrase offline →</button>
+      </div>
+    </section>
+
+    <!-- 2B. OPTIONAL ONBOARDING: RPC & 2-OF-3 VAULT -->
+    <section id="view-setup-extras" class="panel hidden">
+      <div class="hero">
+        <h2>Optional: Node RPC &amp; 2-of-3 Vault</h2>
+        <p class="muted">You can skip this now and configure it anytime in Settings.</p>
+      </div>
+
+      <div class="settings-section">
+        <h3 id="onboard-rpc-heading">1. Electrum / Node RPC (optional)</h3>
+        <p id="onboard-rpc-help" class="muted small">Enter an <code>scruple-electrum</code> URL with no cookie, or a direct <code>scruple node</code> RPC URL with its <code>.cookie</code> token. Saved per network.</p>
+        <div class="grid-2">
+          <label class="field">
+            <span id="onboard-rpc-url-label">RPC / Electrum URL</span>
+            <input id="onboard-rpc-url" type="text" placeholder="http://127.0.0.1:50001" spellcheck="false" />
+          </label>
+          <label class="field">
+            <span>Node Cookie (optional)</span>
+            <div class="pw-wrap">
+              <input id="onboard-rpc-cookie" type="password" placeholder="Only for direct node RPC" spellcheck="false" />
+              <button type="button" class="pw-toggle" data-target="onboard-rpc-cookie">Show</button>
+            </div>
+          </label>
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <h3>2. Browser-Safe 2-of-3 Multisig Vault (optional)</h3>
+        <p class="muted small">A <strong>2-of-3</strong> vault uses your browser key plus <strong>2 other keys</strong> (e.g. <code>scruple</code> CLI + offline paper backup). Any 2 keys are required to spend, so a compromised browser alone cannot drain your vault.</p>
+        <label class="field">
+          <span>Your Browser 83-Byte SQIsign Public Key</span>
+          <div class="copy-row">
+            <input id="onboard-pubkey" type="text" readonly />
+            <button id="onboard-copy-pk" type="button" class="mini-btn">Copy Pubkey</button>
+          </div>
+        </label>
+        <label class="field">
+          <span>Attach Derived v2 Vault Address (<code>...1z...</code>)</span>
+          <input id="onboard-vault-input" type="text" placeholder="Optional: dxsl1z... / txsl1z... / xsl1z..." spellcheck="false" />
+        </label>
+      </div>
+
+      <div class="btn-row">
+        <button id="skip-extras-btn" type="button" class="secondary-btn">Skip for Now</button>
+        <button id="save-extras-btn" type="button" class="primary-btn">Save &amp; Open Wallet</button>
+      </div>
+    </section>
+
+    <!-- 3. UNLOCK -->
+    <section id="view-unlock" class="panel hidden">
+      <div class="hero">
+        <h2>Unlock Scruple Wallet</h2>
+        <p id="unlock-addr" class="mono-preview"></p>
+      </div>
+      <form id="unlock-form">
+        <label class="field">
+          <span>Vault Passphrase</span>
+          <div class="pw-wrap">
+            <input id="unlock-pass" type="password" placeholder="Enter your passphrase" required />
+            <button type="button" class="pw-toggle" data-target="unlock-pass" aria-label="Show password">Show</button>
+          </div>
+        </label>
+        <button type="submit" class="primary-btn">Unlock</button>
+      </form>
+    </section>
+
+    <!-- 4. FULL-PAGE WALLET + SETTINGS -->
+    <section id="view-app" class="hidden">
+      <nav class="nav-tabs nav-tabs-3">
+        <button type="button" class="nav-tab active" data-app-tab="wallet">Wallet</button>
+        <button type="button" class="nav-tab" data-app-tab="sign">Sign / Verify</button>
+        <button type="button" class="nav-tab" data-app-tab="settings">Settings</button>
+      </nav>
+
+      <!-- WALLET LAYER SWITCHER (mirrors scruple-android) -->
+      <div id="layer-switcher" class="segmented-pills" role="tablist" aria-label="Wallet layer">
+        <button type="button" class="seg-pill active" data-layer="l1" role="tab">L1 On-Chain</button>
+        <button type="button" class="seg-pill" data-layer="ecash" role="tab">eCash</button>
+        <button type="button" class="seg-pill" data-layer="vaults" role="tab">Vaults</button>
+      </div>
+
+      <!-- ECASH TAB (SIP-0002 Federated eCash) -->
+      <div id="tab-ecash" class="panel hidden">
+        <div class="balance-card">
+          <div class="addr-head">
+            <span class="balance-label">eCash Balance</span>
+            <span id="ecash-note-count" class="muted small" style="margin:0;">0 coins</span>
+          </div>
+          <div id="ecash-hero-toggle" class="balance-hero clickable" title="Click to toggle XSL / grains">
+            <span id="ecash-balance-val" class="balance-amount">0</span>
+            <span id="ecash-balance-unit" class="balance-unit">XSL</span>
+          </div>
+          <div id="ecash-balance-sub" class="muted small" style="margin-bottom:0.25rem;">0 grains</div>
+
+          <div id="ecash-mint-chips" class="mint-chips"></div>
+
+          <div class="ecash-action-grid">
+            <button id="ecash-open-send-btn" type="button" class="primary-btn">Send</button>
+            <button id="ecash-open-receive-btn" type="button" class="secondary-btn">Receive</button>
+            <button id="ecash-open-deposit-btn" type="button" class="secondary-btn">Deposit (L1 → eCash)</button>
+            <button id="ecash-open-withdraw-btn" type="button" class="secondary-btn">Withdraw (eCash → L1)</button>
+          </div>
+        </div>
+
+        <!-- ADD MINT PANEL -->
+        <div id="ecash-panel-addmint" class="ecash-panel hidden">
+          <h4><span>Connect eCash Mint</span><button type="button" class="mini-btn ecash-close-panel">Close</button></h4>
+          <label class="field">
+            <span>Mint Gateway URL</span>
+            <input id="ecash-mint-url" type="text" placeholder="https://scruple.grownostr.org" spellcheck="false" autocomplete="off" />
+          </label>
+          <div class="send-controls">
+            <label class="toggle-switch">
+              <input id="ecash-restore-toggle" type="checkbox" />
+              <span class="toggle-track"><span class="toggle-thumb"></span></span>
+              <span class="toggle-label">Restore previous balance from backup phrase</span>
+            </label>
+          </div>
+          <button id="ecash-join-btn" type="button" class="primary-btn">Connect Mint</button>
+        </div>
+
+        <!-- SEND ECASH PANEL -->
+        <div id="ecash-panel-send" class="ecash-panel hidden">
+          <h4><span>Send eCash</span><button type="button" class="mini-btn ecash-close-panel">Close</button></h4>
+          <label class="field">
+            <span>Amount (XSL)</span>
+            <input id="ecash-send-amount" type="text" placeholder="0.001" spellcheck="false" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span>Note / Memo (optional)</span>
+            <input id="ecash-send-memo" type="text" placeholder="Coffee, split bill..." autocomplete="off" />
+          </label>
+          <button id="ecash-send-btn" type="button" class="primary-btn">Create Payment Code</button>
+          <div id="ecash-send-result" class="hidden" style="margin-top:0.75rem;">
+            <label class="field">
+              <span>Payment Code (share with recipient)</span>
+              <textarea id="ecash-send-token" rows="4" readonly spellcheck="false"></textarea>
+            </label>
+            <button id="ecash-copy-token-btn" type="button" class="secondary-btn">Copy Code</button>
+          </div>
+        </div>
+
+        <!-- RECEIVE ECASH PANEL -->
+        <div id="ecash-panel-receive" class="ecash-panel hidden">
+          <h4><span>Receive eCash</span><button type="button" class="mini-btn ecash-close-panel">Close</button></h4>
+          <label class="field">
+            <span>Paste Payment Code (<code>scashA...</code>)</span>
+            <textarea id="ecash-recv-token" rows="4" placeholder="scashA..." spellcheck="false"></textarea>
+          </label>
+          <div class="ms-actions" style="margin-top:0;">
+            <button id="ecash-inspect-btn" type="button" class="secondary-btn">Inspect Code</button>
+            <button id="ecash-recv-btn" type="button" class="primary-btn">Add to Balance</button>
+          </div>
+          <div id="ecash-recv-preview" class="proof-box hidden"></div>
+          <label id="ecash-autojoin-wrap" class="inline-check hidden" style="margin-top:0.65rem;">
+            <input id="ecash-autojoin-check" type="checkbox" />
+            <span>Trust &amp; join this mint automatically</span>
+          </label>
+        </div>
+
+        <!-- DEPOSIT L1 -> ECASH PANEL -->
+        <div id="ecash-panel-deposit" class="ecash-panel hidden">
+          <h4><span>Deposit (L1 → eCash)</span><button type="button" class="mini-btn ecash-close-panel">Close</button></h4>
+          <label class="field">
+            <span>Amount (XSL)</span>
+            <input id="ecash-dep-amount" type="text" placeholder="0.01" spellcheck="false" autocomplete="off" />
+          </label>
+          <button id="ecash-dep-quote-btn" type="button" class="primary-btn">Get Deposit Address</button>
+          <div id="ecash-dep-result" class="hidden" style="margin-top:0.8rem;">
+            <div id="ecash-dep-status" class="muted small"></div>
+            <div class="copy-row" style="margin-top:0.4rem;">
+              <input id="ecash-dep-addr" type="text" readonly spellcheck="false" />
+              <button id="ecash-dep-copy-btn" type="button" class="mini-btn">Copy</button>
+            </div>
+            <div class="ms-actions">
+              <button id="ecash-dep-pay-btn" type="button" class="secondary-btn">Pay from L1 Wallet</button>
+              <button id="ecash-dep-check-btn" type="button" class="secondary-btn">Check Status</button>
+              <button id="ecash-dep-claim-btn" type="button" class="primary-btn hidden">Add to Balance</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- WITHDRAW ECASH -> L1 PANEL -->
+        <div id="ecash-panel-withdraw" class="ecash-panel hidden">
+          <h4><span>Withdraw (eCash → L1)</span><button type="button" class="mini-btn ecash-close-panel">Close</button></h4>
+          <label class="field">
+            <span>Destination L1 Address</span>
+            <div class="amount-row">
+              <input id="ecash-wd-to" type="text" placeholder="xsl1... or txsl1..." spellcheck="false" autocomplete="off" />
+              <button id="ecash-wd-self-btn" type="button" class="mini-btn">My Address</button>
+            </div>
+          </label>
+          <label class="field">
+            <span>Amount (XSL)</span>
+            <input id="ecash-wd-amount" type="text" placeholder="0.005" spellcheck="false" autocomplete="off" />
+          </label>
+          <div class="segmented-pills two-col" style="margin-bottom:0.75rem;">
+            <button type="button" class="seg-pill active" data-wd-speed="batched">Standard (Lower Fee)</button>
+            <button type="button" class="seg-pill" data-wd-speed="immediate">Fast</button>
+          </div>
+          <button id="ecash-wd-btn" type="button" class="primary-btn">Withdraw to L1</button>
+          <div id="ecash-wd-result" class="proof-box hidden"></div>
+        </div>
+
+        <div class="section-divider">
+          <div class="addr-head" style="margin-bottom:0.55rem;">
+            <h3 style="margin:0;">Connected Mints</h3>
+            <button id="ecash-refresh-btn" type="button" class="mini-btn">Refresh</button>
+          </div>
+          <div id="ecash-mints-list"></div>
+        </div>
+
+        <div class="section-divider">
+          <h3>Recent eCash Activity</h3>
+          <div id="ecash-activity-list" class="tx-list">
+            <div class="tx-empty">No eCash activity yet.</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- MULTISIG VAULT TAB (guided hero + step flow) -->
+      <div id="tab-multisig" class="panel hidden">
+        <div id="ms-vault-card" class="balance-card">
+          <div class="addr-head">
+            <span id="ms-vault-badge" class="badge-v2">v2 Multisig Vault</span>
+            <div style="display:flex;gap:0.4rem;">
+              <button id="ms-copy-addr-btn" type="button" class="mini-btn">Copy</button>
+              <button id="ms-refresh-btn" type="button" class="mini-btn">Refresh</button>
+            </div>
+          </div>
+          <div id="ms-vault-addr" class="addr-text" style="margin-bottom:0.45rem;">No vault configured yet — click Setup Vault below.</div>
+          <div id="ms-hero-toggle" class="balance-hero clickable" style="margin:0.2rem 0 0.65rem;" title="Click to toggle XSL / grains">
+            <span id="ms-balance-spendable" class="balance-amount">—</span>
+            <span id="ms-balance-unit" class="balance-unit">XSL</span>
+          </div>
+          <div id="ms-balance-meta" class="muted small" style="margin:0;"></div>
+
+          <div class="vault-action-bar">
+            <button id="ms-open-propose-btn" type="button" class="primary-btn">Propose</button>
+            <button id="ms-open-cosign-btn" type="button" class="secondary-btn">Sign / Merge</button>
+            <button id="ms-open-setup-btn" type="button" class="secondary-btn">Setup Vault</button>
+          </div>
+        </div>
+
+        <!-- GUIDED 3-STEP PROGRESS BAR -->
+        <div id="ms-steps-bar" class="vault-steps">
+          <div id="ms-step-1" class="v-step active">1. Propose</div>
+          <div id="ms-step-2" class="v-step">2. Sign (0/2)</div>
+          <div id="ms-step-3" class="v-step">3. Broadcast</div>
+        </div>
+
+        <!-- PANEL: SETUP VAULT -->
+        <div id="ms-panel-setup" class="ecash-panel hidden">
+          <h4><span>Setup M-of-N Vault</span><button type="button" class="mini-btn ms-close-panel">Close</button></h4>
+          <p class="muted small">Requires M of N cosigners to sign any spend. Compatible with <code>scruple multisig</code> PartialTx JSON.</p>
+          <div class="grid-2">
+            <label class="field">
+              <span>Threshold (M required)</span>
+              <input id="ms-threshold" type="number" min="1" max="15" value="2" />
+            </label>
+            <div class="field" style="justify-content:flex-end;">
+              <button id="ms-insert-self-btn" type="button" class="secondary-btn">+ Insert My Pubkey</button>
+            </div>
+          </div>
+          <label class="field">
+            <span>Cosigner 83-byte Pubkeys (one hex key per line)</span>
+            <textarea id="ms-pubkeys" rows="4" placeholder="Paste 2 to 15 83-byte SQIsign pubkeys (166 hex chars each)..." spellcheck="false"></textarea>
+          </label>
+          <button id="ms-derive-btn" type="button" class="primary-btn">Derive &amp; Attach v2 Vault</button>
+        </div>
+
+        <!-- PANEL: PROPOSE SPEND -->
+        <div id="ms-panel-propose" class="ecash-panel hidden">
+          <h4><span>Step 1 · Propose Vault Spend</span><button type="button" class="mini-btn ms-close-panel">Close</button></h4>
+          <label class="field">
+            <span>Recipient Address</span>
+            <input id="ms-send-to" type="text" placeholder="dxsl1... / txsl1... / xsl1..." spellcheck="false" autocomplete="off" />
+          </label>
+          <div class="field">
+            <label for="ms-send-amount" class="field-label">Amount (XSL)</label>
+            <div class="amount-row">
+              <input id="ms-send-amount" type="text" placeholder="0.05" spellcheck="false" autocomplete="off" />
+              <label class="max-pill" title="Spend entire vault balance minus fee">
+                <input id="ms-send-max" type="checkbox" />
+                <span>MAX</span>
+              </label>
+            </div>
+          </div>
+          <button id="ms-propose-btn" type="button" class="primary-btn">Build Proposal →</button>
+        </div>
+
+        <!-- PANEL: SIGN / MERGE / BROADCAST -->
+        <div id="ms-panel-cosign" class="ecash-panel hidden">
+          <h4><span>Steps 2 &amp; 3 · Sign, Merge &amp; Broadcast</span><button type="button" class="mini-btn ms-close-panel">Close</button></h4>
+          <div id="ms-sig-meter" class="sig-meter">
+            <span id="ms-sig-status">No proposal loaded yet</span>
+            <span id="ms-sig-count">0 / 2</span>
+          </div>
+          <label class="field">
+            <span>Active PartialTx JSON</span>
+            <textarea id="ms-partial-json" rows="6" placeholder="Paste PartialTx JSON here (or click Propose above)..." spellcheck="false"></textarea>
+          </label>
+          <div class="ms-actions">
+            <button id="ms-sign-btn" type="button" class="secondary-btn">Sign with My Key</button>
+            <button id="ms-copy-partial-btn" type="button" class="mini-btn">Copy JSON</button>
+            <button id="ms-finalize-btn" type="button" class="primary-btn" disabled>Finalize &amp; Broadcast</button>
+          </div>
+          <details class="adv-details" style="margin-top:0.85rem;margin-bottom:0;">
+            <summary>Merge Another Cosigner's PartialTx</summary>
+            <div class="adv-body">
+              <label class="field">
+                <span>Incoming PartialTx JSON</span>
+                <textarea id="ms-merge-json" rows="4" placeholder="Paste another cosigner's signed PartialTx JSON..." spellcheck="false"></textarea>
+              </label>
+              <button id="ms-merge-btn" type="button" class="secondary-btn">Merge Signatures</button>
+            </div>
+          </details>
+        </div>
+
+        <div id="ms-result" class="proof-box hidden"></div>
+      </div>
+
+      <!-- SIGN / VERIFY TAB -->
+      <div id="tab-sign" class="panel hidden">
+        <div class="settings-section">
+          <h3>Sign a Message</h3>
+          <p class="muted small">Prove you control this address with a post-quantum SQIsign Round-3 signature. Share the full proof JSON so anyone can verify it.</p>
+          <label class="field">
+            <span>Message</span>
+            <textarea id="sign-message" rows="3" placeholder="e.g. I own this address — 2026-12-08" spellcheck="false"></textarea>
+          </label>
+          <button id="sign-btn" type="button" class="primary-btn">Sign with My Key</button>
+          <div id="sign-output" class="hidden" style="margin-top:0.85rem;">
+            <label class="field">
+              <span>Full Proof (address, public key, message, 176-byte signature)</span>
+              <textarea id="sign-proof" rows="9" readonly spellcheck="false"></textarea>
+            </label>
+            <button id="copy-proof-btn" type="button" class="secondary-btn">Copy Full Proof</button>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <h3>Verify a Proof</h3>
+          <p class="muted small">Paste a proof JSON. Verification checks that the public key hashes to the claimed address <em>and</em> that the SQIsign signature is valid for the message. No wallet unlock needed.</p>
+          <label class="field">
+            <span>Proof JSON</span>
+            <textarea id="verify-proof" rows="7" placeholder='{"address":"...","publicKey":"...","message":"...","signature":"..."}' spellcheck="false"></textarea>
+          </label>
+          <button id="verify-btn" type="button" class="secondary-btn">Verify Proof</button>
+          <div id="verify-result" class="status hidden"></div>
+        </div>
+      </div>
+
+      <!-- WALLET TAB -->
+      <div id="tab-wallet" class="panel">
+        <div class="row-between">
+          <div>
+            <h2>Active Account</h2>
+            <p class="muted">Ready for <code>window.scruple</code> dApps and faucets.</p>
+          </div>
+          <select id="main-network" class="compact-select" aria-label="Active network">
+            <option value="devnet">Devnet (dxsl1...)</option>
+            <option value="testnet">Testnet (txsl1...)</option>
+            <option value="mainnet">Mainnet (xsl1...)</option>
+          </select>
+        </div>
+
+        <div class="addr-card">
+          <div class="addr-head">
+            <span class="badge-v1">v1 SQIsign Address</span>
+            <button id="copy-addr-btn" type="button" class="mini-btn">Copy Address</button>
+          </div>
+          <div id="main-address" class="addr-text"></div>
+        </div>
+
+        <div id="vault-banner" class="addr-card vault-card hidden">
+          <div class="addr-head">
+            <span class="badge-v2">v2 Multisig Vault</span>
+            <button id="copy-vault-btn" type="button" class="mini-btn">Copy Vault</button>
+          </div>
+          <div id="main-vault-address" class="addr-text"></div>
+        </div>
+
+        <div class="balance-card">
+          <div class="addr-head">
+            <span class="balance-label">Spendable Balance</span>
+            <button id="refresh-balance-btn" type="button" class="mini-btn">Refresh</button>
+          </div>
+          <div id="l1-hero-toggle" class="balance-hero clickable" title="Click to toggle XSL / grains">
+            <span id="balance-spendable" class="balance-amount">—</span>
+            <span id="balance-unit" class="balance-unit">XSL</span>
+          </div>
+          <div class="balance-stats">
+            <div class="stat-chip">
+              <span class="stat-label">UTXOs</span>
+              <span id="stat-spendable-count" class="stat-val green">—</span>
+            </div>
+            <div class="stat-chip">
+              <span class="stat-label">Immature</span>
+              <span id="stat-immature" class="stat-val amber">0 XSL</span>
+            </div>
+            <div class="stat-chip">
+              <span class="stat-label">Pending</span>
+              <span id="stat-pending" class="stat-val accent">0</span>
+            </div>
+          </div>
+          <div id="balance-meta" class="muted small" style="margin-top:0.55rem;margin-bottom:0;"></div>
+        </div>
+
+        <div class="send-card">
+          <h3>Send XSL</h3>
+          <label class="field">
+            <span>Recipient Address</span>
+            <input id="send-to" type="text" placeholder="dxsl1..." spellcheck="false" autocomplete="off" />
+          </label>
+          <div class="field">
+            <label for="send-amount" class="field-label">Amount (XSL)</label>
+            <div class="amount-row">
+              <input id="send-amount" type="text" placeholder="0.0025" spellcheck="false" autocomplete="off" />
+              <label class="max-pill" title="Send entire spendable balance minus fee">
+                <input id="send-max" type="checkbox" />
+                <span>MAX</span>
+              </label>
+            </div>
+          </div>
+          <div class="send-controls">
+            <label class="toggle-switch">
+              <input id="send-fast-fluff" type="checkbox" checked />
+              <span class="toggle-track"><span class="toggle-thumb"></span></span>
+              <span class="toggle-label">Fast-fluff broadcast</span>
+            </label>
+          </div>
+          <button id="send-btn" type="button" class="primary-btn">Review &amp; Send</button>
+          <div id="send-result" class="proof-box hidden"></div>
+        </div>
+
+        <div class="section-divider">
+          <div class="addr-head" style="margin-bottom:0.65rem;">
+            <h3 style="margin:0;">Recent Transactions</h3>
+            <button id="refresh-history-btn" type="button" class="mini-btn">Refresh</button>
+          </div>
+          <div id="tx-history-list" class="tx-list">
+            <div class="tx-empty">No transactions loaded yet.</div>
+          </div>
+        </div>
+
+        <div class="section-divider">
+          <h3>Connected Sites</h3>
+          <div id="sites-empty" class="muted">No sites connected yet.</div>
+          <ul id="sites-list" class="sites-list"></ul>
+        </div>
+      </div>
+
+      <!-- SETTINGS TAB -->
+      <div id="tab-settings" class="panel hidden">
+        <div class="settings-section">
+          <div class="row-between" style="margin-bottom:0.55rem;">
+            <h3 id="settings-net-heading" style="margin:0;">Network &amp; Node RPC (devnet)</h3>
+            <select id="set-network" class="compact-select" aria-label="Active network">
+              <option value="devnet">Devnet (dxsl1...)</option>
+              <option value="testnet">Testnet (txsl1...)</option>
+              <option value="mainnet">Mainnet (xsl1...)</option>
+            </select>
+          </div>
+          <p class="muted small">Saved per network. Use an <code>scruple-electrum</code> URL with no cookie, or a direct <code>scruple node</code> RPC URL with its <code>.cookie</code> token.</p>
+          <div class="grid-2">
+            <label class="field">
+              <span id="set-rpc-url-label">RPC / Electrum URL (devnet)</span>
+              <input id="set-rpc-url" type="text" placeholder="http://127.0.0.1:50001" spellcheck="false" />
+            </label>
+            <label class="field">
+              <span>Node Cookie (optional)</span>
+              <div class="pw-wrap">
+                <input id="set-rpc-cookie" type="password" placeholder="Only for direct node RPC" spellcheck="false" />
+                <button type="button" class="pw-toggle" data-target="set-rpc-cookie" aria-label="Show cookie">Show</button>
+              </div>
+            </label>
+          </div>
+          <button id="save-rpc-btn" type="button" class="secondary-btn">Save RPC Settings</button>
+        </div>
+
+        <div class="settings-section">
+          <h3>Security &amp; Backup</h3>
+          <label class="field" style="max-width:260px;">
+            <span>Auto-Lock Timer</span>
+            <select id="set-autolock">
+              <option value="5">5 minutes</option>
+              <option value="15">15 minutes</option>
+              <option value="60">1 hour</option>
+              <option value="0">Never</option>
+            </select>
+          </label>
+
+          <label class="field" style="margin-bottom:0.4rem;"><span>24-Word Recovery Phrase</span></label>
+          <form id="reveal-form" class="inline-form">
+            <div class="pw-wrap" style="flex:1;">
+              <input id="reveal-pass" type="password" placeholder="Enter passphrase to reveal 24 words" aria-label="Vault passphrase" autocomplete="current-password" required />
+              <button type="button" class="pw-toggle" data-target="reveal-pass" aria-label="Show password">Show</button>
+            </div>
+            <button type="submit" class="secondary-btn">Reveal Phrase</button>
+            <button id="hide-phrase-btn" type="button" class="ghost-btn hidden">Hide</button>
+          </form>
+          <div id="reveal-box" class="word-grid hidden" style="margin-top:10px;"></div>
+
+          <label class="field" style="margin-top:0.95rem;margin-bottom:0.4rem;"><span>Encrypted Backup (<code>wallet.json</code>)</span></label>
+          <form id="export-form" class="inline-form">
+            <div class="pw-wrap" style="flex:1;">
+              <input id="export-pass" type="password" placeholder="Enter passphrase to export encrypted wallet.json" aria-label="Passphrase for wallet.json export" autocomplete="current-password" required />
+              <button type="button" class="pw-toggle" data-target="export-pass" aria-label="Show password">Show</button>
+            </div>
+            <button type="submit" class="secondary-btn">Export wallet.json</button>
+          </form>
+        </div>
+
+        <div class="settings-section">
+          <h3>Keys &amp; Watch-Only Vault</h3>
+          <p class="muted small">For full M-of-N vault creation, proposing, signing, and broadcasting, use the <strong>Vaults</strong> tab under <strong>Wallet</strong>.</p>
+          <label class="field">
+            <span>Your 83-Byte SQIsign Public Key</span>
+            <div class="copy-row">
+              <input id="adv-pubkey" type="text" readonly />
+              <button id="copy-pk-btn" type="button" class="mini-btn">Copy Pubkey</button>
+            </div>
+          </label>
+          <label class="field">
+            <span>Attach Watch-Only v2 Vault Address (optional)</span>
+            <div class="copy-row">
+              <input id="adv-vault-input" type="text" placeholder="dxsl1z... / txsl1z... / xsl1z..." spellcheck="false" />
+              <button id="save-vault-btn" type="button" class="mini-btn">Set Vault</button>
+            </div>
+          </label>
+        </div>
+
+        <div class="settings-section">
+          <h3>Danger Zone</h3>
+          <p class="muted small">Removes the encrypted vault and settings from this browser. Back up your 24-word phrase or <code>wallet.json</code> first.</p>
+          <button id="reset-init-btn" type="button" class="danger-btn">Reset / Wipe Wallet</button>
+          <div id="reset-confirm-box" class="confirm-box hidden">
+            <p class="muted small">Make sure you backed up your 24-word phrase! Type <strong>WIPE</strong> to confirm:</p>
+            <div class="copy-row">
+              <input id="reset-confirm-input" type="text" placeholder="Type WIPE" spellcheck="false" />
+              <button id="reset-confirm-btn" type="button" class="danger-btn">Confirm Wipe</button>
+              <button id="reset-cancel-btn" type="button" class="secondary-btn">Cancel</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div id="status" class="status hidden"></div>
+  </main>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

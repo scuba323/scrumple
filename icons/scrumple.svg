@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Scrumple">
+  <!-- Crumpled/folded flat-vector wallet matching Graindrop's exact style & palette -->
+  <!-- Back flap peeking out (slight playful tilt) -->
+  <path d="M 102 152 L 368 88 C 388 83, 408 96, 412 116 L 424 168 L 96 196 Z"
+        fill="#b8e4ff" stroke="#31b5ff" stroke-width="26" stroke-linejoin="round"/>
+
+  <!-- Main wallet body (slightly organic/crumpled corners) -->
+  <path d="M 64 176
+           C 64 152, 82 134, 108 134
+           L 368 134
+           L 448 214
+           L 448 394
+           C 448 418, 428 436, 404 436
+           L 106 436
+           C 82 436, 64 418, 64 394
+           Z"
+        fill="#daf1ff" stroke="#31b5ff" stroke-width="28" stroke-linejoin="round"/>
+
+  <!-- Subtle crumpled paper crease lines -->
+  <path d="M 68 256 L 136 226 L 194 252" fill="none" stroke="#a6dbff" stroke-width="10" stroke-linecap="round" stroke-linejoin="round" opacity="0.75"/>
+  <path d="M 442 332 L 378 360 L 344 338" fill="none" stroke="#a6dbff" stroke-width="10" stroke-linecap="round" stroke-linejoin="round" opacity="0.75"/>
+
+  <!-- Folded corner dog-ear ("scrumple" flair!) -->
+  <path d="M 368 134 L 368 194 C 368 206, 378 214, 390 214 L 448 214 Z"
+        fill="#b8e4ff" stroke="#31b5ff" stroke-width="24" stroke-linejoin="round"/>
+
+  <!-- Clean serif-inspired ℈ (U+2108, Э-shaped) matching Graindrop's glyph -->
+  <path d="M 186 224
+           C 208 202, 232 194, 258 194
+           C 312 194, 344 234, 344 294
+           C 344 354, 312 394, 258 394
+           C 230 394, 204 384, 184 360
+           L 208 338
+           C 222 356, 238 364, 256 364
+           C 288 364, 308 336, 310 306
+           L 216 306
+           L 216 280
+           L 310 280
+           C 308 250, 288 224, 256 224
+           C 238 224, 222 232, 210 246
+           Z"
+        fill="#31b5ff"/>
+</svg>

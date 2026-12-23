@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Scrumple Approval</title>
+  <link rel="stylesheet" href="approve.css" />
+</head>
+<body>
+  <main class="wrap">
+    <header class="top">
+      <img src="icons/icon-48.png" alt="Scrumple" class="logo" width="36" height="36" />
+      <div>
+        <h1>Scrumple Request</h1>
+        <span id="origin-text" class="origin">...</span>
+      </div>
+    </header>
+
+    <section class="card">
+      <div id="action-badge" class="badge">CONNECT</div>
+      <h2 id="action-title">Site Permission Request</h2>
+      <p id="action-desc" class="desc"></p>
+
+      <div id="addr-preview" class="preview-box hidden">
+        <span id="addr-preview-label" class="label">Account</span>
+        <div id="preview-addr" class="mono"></div>
+      </div>
+
+      <div id="msg-preview" class="preview-box hidden">
+        <span id="msg-preview-label" class="label">Message to Sign (SQIsign Round-3)</span>
+        <pre id="preview-msg" class="msg-pre"></pre>
+      </div>
+
+      <label id="remember-wrap" class="remember-row">
+        <input id="remember-check" type="checkbox" checked />
+        <span>Remember this site (auto-approve address reads)</span>
+      </label>
+    </section>
+
+    <div class="btn-row">
+      <button id="reject-btn" type="button" class="reject-btn">Reject</button>
+      <button id="approve-btn" type="button" class="approve-btn">Approve</button>
+    </div>
+  </main>
+  <script type="module" src="approve.js"></script>
+</body>
+</html>

@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Scrumple</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="wrap">
+    <header class="top">
+      <div class="brand">
+        <img src="icons/icon-48.png" alt="Scrumple" class="logo" width="32" height="32" />
+        <div>
+          <h1>Scrumple</h1>
+          <span class="sub">window.scruple</span>
+        </div>
+      </div>
+      <div class="top-right">
+        <span id="rpc-badge" class="pill pill-off">offline</span>
+        <button id="expand-btn" type="button" class="icon-btn hidden" title="Expand to full page">⤢</button>
+        <button id="settings-btn" type="button" class="icon-btn hidden" title="Settings">⚙</button>
+        <button id="lock-btn" type="button" class="icon-btn hidden" title="Lock wallet">Lock</button>
+      </div>
+    </header>
+
+    <!-- UNLOCK VIEW -->
+    <section id="view-unlock" class="hidden">
+      <div class="hero">
+        <h2>Welcome Back</h2>
+        <p id="unlock-addr" class="mono-preview"></p>
+      </div>
+      <form id="unlock-form">
+        <label class="field">
+          <span>Passphrase</span>
+          <div class="pw-wrap">
+            <input id="unlock-pass" type="password" placeholder="Enter vault passphrase" required />
+            <button type="button" class="pw-toggle" data-target="unlock-pass">Show</button>
+          </div>
+        </label>
+        <button type="submit" class="primary-btn">Unlock</button>
+      </form>
+    </section>
+
+    <!-- MAIN WALLET VIEW -->
+    <section id="view-main" class="hidden">
+      <div class="net-row">
+        <label class="inline-label" for="main-network">Network</label>
+        <select id="main-network" class="compact-select">
+          <option value="devnet">Devnet (dxsl1...)</option>
+          <option value="testnet">Testnet (txsl1...)</option>
+          <option value="mainnet">Mainnet (xsl1...)</option>
+        </select>
+      </div>
+
+      <div class="addr-card">
+        <div class="addr-head">
+          <span class="badge-v1">v1 SQIsign Address</span>
+          <button id="copy-addr-btn" type="button" class="mini-btn">Copy</button>
+        </div>
+        <div id="main-address" class="addr-text"></div>
+      </div>
+
+      <div id="vault-banner" class="addr-card vault-card hidden">
+        <div class="addr-head">
+          <span class="badge-v2">v2 Multisig Vault</span>
+          <button id="copy-vault-btn" type="button" class="mini-btn">Copy</button>
+        </div>
+        <div id="main-vault-address" class="addr-text"></div>
+      </div>
+
+      <div class="addr-card">
+        <div class="addr-head">
+          <span>Balance</span>
+          <button id="refresh-balance-btn" type="button" class="mini-btn">Refresh</button>
+        </div>
+        <div id="popup-balance" class="addr-text">— XSL</div>
+        <div id="popup-balance-meta" class="muted"></div>
+      </div>
+
+      <div class="sites" style="display:flex;gap:8px;">
+        <button id="send-open-btn" type="button" class="primary-btn full">Send XSL ↗</button>
+        <button id="sign-verify-btn" type="button" class="secondary-btn full">Sign / Verify ↗</button>
+      </div>
+
+      <div class="sites">
+        <h2>Connected Sites</h2>
+        <div id="sites-empty" class="empty">No sites connected yet.</div>
+        <ul id="sites-list"></ul>
+      </div>
+    </section>
+
+    <!-- SETTINGS VIEW -->
+    <section id="view-settings" class="hidden">
+      <div class="settings-header">
+        <button id="back-btn" type="button" class="icon-btn">← Back</button>
+        <h2>Settings</h2>
+        <button id="full-settings-btn" type="button" class="mini-btn">Full Page ↗</button>
+      </div>
+
+      <div class="settings-block">
+        <label class="field">
+          <span>Auto-Lock Timer</span>
+          <select id="set-autolock">
+            <option value="5">5 minutes</option>
+            <option value="15">15 minutes</option>
+            <option value="60">1 hour</option>
+            <option value="0">Never</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="settings-block">
+        <label class="field">
+          <span id="rpc-url-label">Electrum / RPC URL (devnet)</span>
+          <input id="adv-rpc-url" type="text" placeholder="http://127.0.0.1:50001" spellcheck="false" />
+        </label>
+        <label class="field">
+          <span>RPC Cookie Hex (optional)</span>
+          <div class="pw-wrap">
+            <input id="adv-rpc-cookie" type="password" placeholder="64-hex .cookie token" spellcheck="false" />
+            <button type="button" class="pw-toggle" data-target="adv-rpc-cookie">Show</button>
+          </div>
+        </label>
+        <button id="save-rpc-btn" type="button" class="secondary-btn full">Save RPC</button>
+      </div>
+
+      <div class="settings-block">
+        <form id="reveal-form" class="copy-row">
+          <div class="pw-wrap" style="flex:1;">
+            <input id="reveal-pass" type="password" placeholder="Passphrase to reveal 24 words" required />
+            <button type="button" class="pw-toggle" data-target="reveal-pass">Show</button>
+          </div>
+          <button type="submit" class="mini-btn">Reveal</button>
+          <button id="hide-phrase-btn" type="button" class="mini-btn hidden">Hide</button>
+        </form>
+        <div id="reveal-box" class="mnemonic-box hidden" style="margin-top:6px;"></div>
+      </div>
+
+      <details class="adv-details">
+        <summary>Advanced &amp; Native v2 Multisig Vault</summary>
+        <div class="adv-body">
+          <div class="adv-block">
+            <p class="small muted">1. Copy your 83-byte pubkey.<br />2. Run <code>scruple multisig derive --threshold 2 --pubkey ...</code><br />3. Attach the <code>...1z...</code> vault address below:</p>
+            <div class="copy-row">
+              <input id="adv-pubkey" type="text" readonly />
+              <button id="copy-pk-btn" type="button" class="mini-btn">Copy PK</button>
+            </div>
+            <div class="copy-row" style="margin-top:6px;">
+              <input id="adv-vault-input" type="text" placeholder="Optional v2 vault (dxsl1z...)" spellcheck="false" />
+              <button id="save-vault-btn" type="button" class="mini-btn">Set</button>
+            </div>
+          </div>
+          <div class="adv-block">
+            <button id="reset-init-btn" type="button" class="danger-btn full">Reset / Wipe Wallet</button>
+            <div id="reset-confirm-box" class="confirm-box hidden">
+              <input id="reset-confirm-input" type="text" placeholder="Type WIPE to confirm" spellcheck="false" style="margin-bottom:6px;" />
+              <div class="copy-row">
+                <button id="reset-confirm-btn" type="button" class="danger-btn" style="flex:1;">Wipe</button>
+                <button id="reset-cancel-btn" type="button" class="mini-btn">Cancel</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <div id="status" class="status hidden"></div>
+  </div>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

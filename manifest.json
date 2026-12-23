@@ -1,0 +1,60 @@
+{
+  "manifest_version": 3,
+  "name": "Scrumple — Scruple Wallet",
+  "version": "0.1.0",
+  "description": "Browser wallet & window.scruple provider for Scruple (XSL / ℈) with SQIsign Round-3 WASM signing.",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "permissions": [
+    "storage"
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  },
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "http://[::1]/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_start"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "inpage.js"
+      ],
+      "matches": [
+        "<all_urls>"
+      ]
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Scrumple",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA9lNfO7GzWl/MzaL2VqehbolgPpnuCMoS22uyzmBsgj0peeTQNZ0Ic4Kt47sCzmaAxp78oXPZrqyCA6JKuzFuefQg8LBfDrig8RGXXaXJPr+AF9a76c/r6WTh3Fo52DR+f1GfGcyegUco5kh3BQSMuAV9DjPIAPzIuCqg04c2WrYpMT9qpZMne3inY3uwNZHmZrULdNu5ysdW80iezKhf1PSyiZb8NNfakX/87Ua8y0UVmRvfBAuv4WgZ6Dk/awFv1qA5K4uPtsl8OYbh88vnOKdRQP+zsLg3YKIyk4F11lkmXqD9Hm2rf9EK1enTWpsG0+Q1CuwXMrNK4WyEWsz70QIDAQAB"
+}
