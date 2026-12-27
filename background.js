@@ -3,6 +3,8 @@ import {
   DUST_FLOOR_GRAINS,
   EcashWallet,
   EncryptedStorageAdapter,
+  MAX_TX_IO,
+  MAX_TX_SIZE,
   MIN_RELAY_FEE_PER_BYTE,
   NETWORK_CONFIGS,
   SQISIGN_PK_LEN,
@@ -61,6 +63,46 @@ function getProvider(state) {
     transport: 'http',
     expectedNetwork: state.network,
   });
+}
+
+async function getChainPolicy(provider) {
+  let dustFloor = DUST_FLOOR_GRAINS;
+  let feeRatePerByte = MIN_RELAY_FEE_PER_BYTE;
+  try {
+    const info = await provider.getChainInfo();
+    if (info?.dustFloor != null) dustFloor = BigInt(info.dustFloor);
+    if (
+      info?.minRelayFeePerByte != null &&
+      BigInt(info.minRelayFeePerByte) >= BigInt(MIN_RELAY_FEE_PER_BYTE)
+    ) {
+      feeRatePerByte = BigInt(info.minRelayFeePerByte);
+    }
+  } catch {
+    // Fall back to protocol minimums; the subsequent UTXO/broadcast call reports connectivity errors.
+  }
+  return { dustFloor, feeRatePerByte };
+}
+
+async function describeApprovalOutputs(network, outputs) {
+  const described = [];
+  let totalOut = 0n;
+  for (const o of outputs) {
+    const amount = BigInt(o.amount);
+    totalOut += amount;
+    let address = '';
+    try {
+      address = await formatAddressBech32m(network, o.addr_version, o.addr_hash);
+    } catch {
+      address = o.addr_hash;
+    }
+    described.push({
+      address,
+      amountXsl: formatXsl(amount),
+      amountGrains: amount.toString(),
+      addrVersion: o.addr_version,
+    });
+  }
+  return { outputs: described, totalOut };
 }
 
 const VALID_NETWORKS = Object.keys(NETWORK_CONFIGS);
@@ -225,6 +267,8 @@ async function getEcashActivity(network) {
 const pendingApprovals = new Map();
 // Unconfirmed spent outpoints keyed by network ("height:txIndex:outIndex") to avoid cross-network collisions
 const pendingSpentByNetwork = new Map();
+const PENDING_SPENT_STORAGE_KEY = 'pendingSpent_v1';
+let pendingSpentHydrated = false;
 
 function getPendingSpentSet(network) {
   const net = VALID_NETWORKS.includes(network) ? network : 'devnet';
@@ -234,6 +278,54 @@ function getPendingSpentSet(network) {
     pendingSpentByNetwork.set(net, set);
   }
   return set;
+}
+
+async function hydratePendingSpent() {
+  if (pendingSpentHydrated) return;
+  try {
+    const stored = await chrome.storage.local.get([PENDING_SPENT_STORAGE_KEY]);
+    const raw = stored[PENDING_SPENT_STORAGE_KEY];
+    if (raw && typeof raw === 'object') {
+      for (const net of VALID_NETWORKS) {
+        const arr = raw[net];
+        if (Array.isArray(arr)) {
+          pendingSpentByNetwork.set(
+            net,
+            new Set(arr.filter((entry) => typeof entry === 'string' && entry.length > 0)),
+          );
+        }
+      }
+    }
+  } catch {
+    // ignore corrupt pending-spend state
+  }
+  pendingSpentHydrated = true;
+}
+
+async function persistPendingSpent() {
+  const serialized = {};
+  for (const [net, set] of pendingSpentByNetwork.entries()) {
+    serialized[net] = [...set];
+  }
+  await chrome.storage.local.set({ [PENDING_SPENT_STORAGE_KEY]: serialized });
+}
+
+async function addPendingSpent(network, keys) {
+  const set = getPendingSpentSet(network);
+  for (const key of keys) set.add(key);
+  await persistPendingSpent();
+}
+
+async function removePendingSpent(network, keys) {
+  const set = getPendingSpentSet(network);
+  for (const key of keys) set.delete(key);
+  await persistPendingSpent();
+}
+
+async function clearPendingSpentStorage() {
+  pendingSpentByNetwork.clear();
+  pendingSpentHydrated = true;
+  await chrome.storage.local.remove(PENDING_SPENT_STORAGE_KEY);
 }
 
 chrome.windows.onRemoved.addListener((windowId) => {
@@ -791,6 +883,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       await ensureCrypto();
       await hydrateUnlockedSession();
       await checkAutoLock();
+      await hydratePendingSpent();
 
       if (msg?.type === 'scruple_rpc') {
         let senderOrigin = '';
@@ -1009,6 +1102,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         const sendMax = Boolean(msg.sendMax);
         const provider = getProvider(state);
+        const policy = await getChainPolicy(provider);
         const utxos = (await provider.getUtxos([state.addrHashHex])).filter(
           (u) =>
             u.mature &&
@@ -1026,82 +1120,120 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         let changeGrains = 0n;
         if (sendMax) {
           selected = utxos;
-          const totalAvailable = selected.reduce((acc, u) => acc + u.amount, 0n);
-          const feeRate = MIN_RELAY_FEE_PER_BYTE;
-          let estFee = BigInt(estimateSingleSigTxBytes(selected, [{ amount: totalAvailable }])) * feeRate;
-          sendAmount = totalAvailable - estFee;
-          if (sendAmount > 0n) {
-            estFee = BigInt(estimateSingleSigTxBytes(selected, [{ amount: sendAmount }])) * feeRate;
-            sendAmount = totalAvailable - estFee;
+          if (selected.length > MAX_TX_IO) {
+            sendResponse({ ok: false, error: `Too many UTXOs (max ${MAX_TX_IO})` });
+            return;
           }
+          const totalAvailable = selected.reduce((acc, u) => acc + u.amount, 0n);
+          let amount = totalAvailable;
+          let estFee = 0n;
+          for (let i = 0; i < 8; i++) {
+            const estBytes = estimateSingleSigTxBytes(selected, [{ amount }]);
+            if (estBytes > MAX_TX_SIZE) {
+              sendResponse({ ok: false, error: `Transaction exceeds MAX_TX_SIZE (${MAX_TX_SIZE} bytes)` });
+              return;
+            }
+            const fee = BigInt(estBytes) * policy.feeRatePerByte;
+            const nextAmount = totalAvailable - fee;
+            estFee = fee;
+            if (nextAmount === amount) break;
+            amount = nextAmount;
+            if (amount <= 0n) break;
+          }
+          const finalBytes = estimateSingleSigTxBytes(selected, [
+            { amount: amount > 0n ? amount : 0n },
+          ]);
+          if (finalBytes > MAX_TX_SIZE) {
+            sendResponse({ ok: false, error: `Transaction exceeds MAX_TX_SIZE (${MAX_TX_SIZE} bytes)` });
+            return;
+          }
+          estFee = BigInt(finalBytes) * policy.feeRatePerByte;
+          sendAmount = totalAvailable - estFee;
           feeGrains = estFee;
-          if (sendAmount < DUST_FLOOR_GRAINS) {
+          if (sendAmount < policy.dustFloor) {
             sendResponse({
               ok: false,
-              error: `Insufficient funds after fee (need at least ${formatXsl(DUST_FLOOR_GRAINS)} XSL)`,
+              error: `Insufficient funds after fee (need at least ${formatXsl(policy.dustFloor)} XSL)`,
             });
             return;
           }
         } else {
           const targetAmount = parseXslInput(msg.amountXsl);
-          const sel = selectCoins({ utxos, recipients: [{ amount: targetAmount }] });
+          const sel = selectCoins({
+            utxos,
+            recipients: [{ amount: targetAmount }],
+            feeRatePerByte: policy.feeRatePerByte,
+            dustFloor: policy.dustFloor,
+          });
           selected = sel.selected;
+          if (selected.length > MAX_TX_IO) {
+            sendResponse({ ok: false, error: `Too many UTXOs (max ${MAX_TX_IO})` });
+            return;
+          }
           sendAmount = targetAmount;
           feeGrains = sel.feeGrains;
           changeGrains = sel.changeGrains;
         }
-        const decision = await promptUserApproval({
-          kind: 'SEND',
-          origin: 'Scrumple Wallet',
-          network: state.network,
-          to: toAddr,
-          amountXsl: formatXsl(sendAmount),
-          feeXsl: formatXsl(feeGrains),
-          totalXsl: formatXsl(sendAmount + feeGrains),
-          sendMax,
-        });
-        if (!decision?.approved) {
-          sendResponse({ ok: false, error: 'Transaction cancelled' });
+
+        const selectedKeys = selected.map((u) => outpointKey(u.outpoint));
+        await addPendingSpent(state.network, selectedKeys);
+        let broadcasted = false;
+        try {
+          const decision = await promptUserApproval({
+            kind: 'SEND',
+            origin: 'Scrumple Wallet',
+            network: state.network,
+            to: toAddr,
+            amountXsl: formatXsl(sendAmount),
+            feeXsl: formatXsl(feeGrains),
+            totalXsl: formatXsl(sendAmount + feeGrains),
+            sendMax,
+          });
+          if (!decision?.approved) {
+            sendResponse({ ok: false, error: 'Transaction cancelled' });
+            return;
+          }
+          if (!unlockedSecretKey) {
+            sendResponse({ ok: false, error: 'Wallet was locked while waiting for approval' });
+            return;
+          }
+          touchActivity();
+          const outputs = [{ addrVersion: dest.version, addrHashHex: dest.addrHashHex, amount: sendAmount }];
+          if (!sendMax && changeGrains > 0n) {
+            outputs.push({ addrVersion: 1, addrHashHex: state.addrHashHex, amount: changeGrains });
+          }
+          const secretKeyHex = bytesToHex(unlockedSecretKey);
+          const signed = await buildAndSignTx(
+            selected.map((u) => ({
+              outpoint: u.outpoint,
+              txidHex: u.txid,
+              amount: u.amount,
+              addrVersion: u.addrVersion,
+              addrHashHex: u.addrHashHex,
+              isCoinbase: Boolean(u.isCoinbase),
+              pubkeyHex: state.publicKeyHex,
+              secretKeyHex,
+            })),
+            outputs,
+          );
+          const res = await provider.broadcastTransaction(signed.txHex, {
+            fastFluff: msg.fastFluff !== false,
+          });
+          broadcasted = true;
+          sendResponse({
+            ok: true,
+            txid: (typeof res === 'string' ? res : res?.txid) || signed.txid,
+            fee: res?.fee ?? Number(signed.feeGrains),
+            bytes: res?.bytes ?? signed.sizeBytes,
+            amountXsl: formatXsl(sendAmount),
+            feeXsl: formatXsl(signed.feeGrains),
+          });
           return;
+        } finally {
+          if (!broadcasted) {
+            await removePendingSpent(state.network, selectedKeys);
+          }
         }
-        if (!unlockedSecretKey) {
-          sendResponse({ ok: false, error: 'Wallet was locked while waiting for approval' });
-          return;
-        }
-        touchActivity();
-        const outputs = [{ addrVersion: dest.version, addrHashHex: dest.addrHashHex, amount: sendAmount }];
-        if (!sendMax && changeGrains > 0n) {
-          outputs.push({ addrVersion: 1, addrHashHex: state.addrHashHex, amount: changeGrains });
-        }
-        const secretKeyHex = bytesToHex(unlockedSecretKey);
-        const signed = await buildAndSignTx(
-          selected.map((u) => ({
-            outpoint: u.outpoint,
-            txidHex: u.txid,
-            amount: u.amount,
-            addrVersion: u.addrVersion,
-            addrHashHex: u.addrHashHex,
-            isCoinbase: Boolean(u.isCoinbase),
-            pubkeyHex: state.publicKeyHex,
-            secretKeyHex,
-          })),
-          outputs,
-        );
-        const res = await provider.broadcastTransaction(signed.txHex, {
-          fastFluff: msg.fastFluff !== false,
-        });
-        for (const inp of selected) {
-          pendingSpent.add(outpointKey(inp.outpoint));
-        }
-        sendResponse({
-          ok: true,
-          txid: (typeof res === 'string' ? res : res?.txid) || signed.txid,
-          fee: res?.fee ?? Number(signed.feeGrains),
-          bytes: res?.bytes ?? signed.sizeBytes,
-          amountXsl: formatXsl(sendAmount),
-          feeXsl: formatXsl(signed.feeGrains),
-        });
-        return;
       }
 
       if (msg?.type === 'popup_getState') {
@@ -1765,7 +1897,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       if (msg?.type === 'popup_resetWallet') {
         await lockInMemory();
-        pendingSpentByNetwork.clear();
+        await clearPendingSpentStorage();
         const allStored = await chrome.storage.local.get(null);
         const ecashKeys = Object.keys(allStored).filter(
           (k) => k.startsWith('scrumple-ecash-') || k.startsWith('ecashActivity_'),
@@ -1831,6 +1963,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const prevUrl = current.networkConfigs[targetNet]?.rpcUrl || '';
         if (prevUrl !== rpcUrl) {
           pendingSpentByNetwork.delete(targetNet);
+          await persistPendingSpent();
         }
         const networkConfigs = {
           ...current.networkConfigs,
@@ -1896,12 +2029,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const parsed = await parseAddress(state.vaultAddress, state.network);
         const provider = getProvider(state);
         const items = await provider.getUtxos([parsed.addrHashHex]);
+        const pendingSpent = getPendingSpentSet(state.network);
         let spendable = 0n;
         let immature = 0n;
         let spendableCount = 0;
         let pendingCount = 0;
         for (const u of items) {
-          if (u.spentInMempool) {
+          if (u.spentInMempool || pendingSpent.has(outpointKey(u.outpoint))) {
             pendingCount += 1;
             continue;
           }
@@ -1932,8 +2066,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!state.rpcUrl) {
           throw new Error(`No Electrum / RPC URL configured for ${state.network}`);
         }
+        if (state.vaultAddress) {
+          const vaultParsed = await parseAddress(state.vaultAddress, state.network);
+          if (vaultParsed.addrHashHex.toLowerCase() !== String(state.vaultDescriptor.addr_hash_hex).toLowerCase()) {
+            throw new Error('Configured vault address does not match the stored multisig descriptor');
+          }
+        }
         const dest = await parseAddress(String(msg.to || '').trim(), state.network);
         const provider = getProvider(state);
+        const policy = await getChainPolicy(provider);
         const utxos = await provider.getUtxos([state.vaultDescriptor.addr_hash_hex]);
         const sendMax = Boolean(msg.sendMax);
         const amountGrains = sendMax ? 0n : parseXslInput(msg.amountXsl);
@@ -1944,6 +2085,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           toAddrHashHex: dest.addrHashHex,
           amountGrains,
           sendMax,
+          feeRatePerByte: policy.feeRatePerByte,
+          dustFloor: policy.dustFloor,
+          pendingOutpoints: getPendingSpentSet(state.network),
         });
         sendResponse({
           ok: true,
@@ -1966,7 +2110,29 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         } catch {
           throw new Error('Invalid PartialTx JSON');
         }
-        const res = await signPartialTx(parsed, {
+        const validated = await validatePartialTx(parsed);
+        const { outputs, totalOut } = await describeApprovalOutputs(state.network, validated.outputs);
+        const totalIn = validated.spent_inputs.reduce(
+          (acc, si) => acc + BigInt(si.utxo.output.amount),
+          0n,
+        );
+        const decision = await promptUserApproval({
+          kind: 'SIGN_MULTISIG',
+          origin: 'Scrumple Multisig Vault',
+          network: state.network,
+          address: state.address,
+          to: outputs[0]?.address || '',
+          amountXsl: formatXsl(totalOut),
+          feeXsl: formatXsl(totalIn - totalOut),
+          totalXsl: formatXsl(totalIn),
+          outputs,
+        });
+        if (!decision?.approved) {
+          sendResponse({ ok: false, error: 'Signing cancelled' });
+          return;
+        }
+        if (!unlockedSecretKey) throw new Error('Wallet was locked while waiting for approval.');
+        const res = await signPartialTx(validated, {
           pubkeyHex: state.publicKeyHex,
           secretKeyHex: bytesToHex(unlockedSecretKey),
         });
@@ -1990,8 +2156,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         } catch {
           throw new Error('Both inputs must be valid PartialTx JSON');
         }
-        const merged = mergePartialTxs(base, incoming);
-        const validated = validatePartialTx(merged);
+        const merged = await mergePartialTxs(base, incoming);
+        const validated = await validatePartialTx(merged);
         sendResponse({
           ok: true,
           partialJson: JSON.stringify(validated, null, 2),
@@ -2010,6 +2176,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           throw new Error('Invalid PartialTx JSON');
         }
         const finalized = await finalizePartialTx(parsed);
+        const { outputs, totalOut } = await describeApprovalOutputs(state.network, finalized.outputs);
         if (msg.broadcast) {
           if (!state.rpcUrl) {
             throw new Error(`No Electrum / RPC URL configured for ${state.network}`);
@@ -2018,10 +2185,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             kind: 'SEND',
             origin: 'Scrumple Multisig Vault',
             network: state.network,
-            to: state.vaultAddress || 'v2 multisig spend',
-            amountXsl: `${finalized.signatureCount}-of-${finalized.threshold} verified`,
+            to: outputs[0]?.address || state.vaultAddress || 'v2 multisig spend',
+            amountXsl: formatXsl(totalOut),
             feeXsl: formatXsl(finalized.feeGrains),
-            totalXsl: `${finalized.sizeBytes} bytes`,
+            totalXsl: formatXsl(finalized.totalInGrains),
+            outputs,
+            signatureCount: finalized.signatureCount,
+            threshold: finalized.threshold,
             sendMax: false,
           });
           if (!decision?.approved) {
@@ -2029,15 +2199,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             return;
           }
           const provider = getProvider(state);
-          const br = await provider.broadcastTransaction(finalized.txHex, { fastFluff: true });
-          sendResponse({
-            ok: true,
-            broadcasted: true,
-            txid: (typeof br === 'string' ? br : br?.txid) || finalized.txid,
-            feeXsl: formatXsl(finalized.feeGrains),
-            sizeBytes: finalized.sizeBytes,
-          });
-          return;
+          const spentKeys = finalized.spentOutpoints.map((p) => outpointKey(p));
+          await addPendingSpent(state.network, spentKeys);
+          let broadcasted = false;
+          try {
+            const br = await provider.broadcastTransaction(finalized.txHex, { fastFluff: true });
+            broadcasted = true;
+            sendResponse({
+              ok: true,
+              broadcasted: true,
+              txid: (typeof br === 'string' ? br : br?.txid) || finalized.txid,
+              feeXsl: formatXsl(finalized.feeGrains),
+              sizeBytes: finalized.sizeBytes,
+            });
+            return;
+          } finally {
+            if (!broadcasted) await removePendingSpent(state.network, spentKeys);
+          }
         }
         sendResponse({
           ok: true,
