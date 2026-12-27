@@ -192,8 +192,47 @@ let lastActivityAt = 0;
 
 // Cached per-network EcashWallet instances (cleared on lock/reset)
 const ecashWalletCache = new Map();
+const MAX_ECASH_TOKEN_LENGTH = 262144;
+const MAX_ECASH_MEMO_LENGTH = 512;
 
-function normalizeMintUrl(rawUrl) {
+function isLoopbackHostname(hostname) {
+  const host = String(hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+}
+
+function isPrivateHostname(hostname) {
+  const host = String(hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
+    return true;
+  }
+  const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (m) {
+    const octets = m.slice(1).map(Number);
+    if (octets.some((n) => n > 255)) return true;
+    const [a, b] = octets;
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      a >= 224
+    );
+  }
+  if (host.includes(':')) {
+    return (
+      host === '::1' ||
+      host === '::' ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('fe80')
+    );
+  }
+  return false;
+}
+
+function normalizeMintUrl(rawUrl, { forToken = false } = {}) {
   const trimmed = String(rawUrl || '').trim();
   if (!trimmed) throw new Error('Enter a mint gateway URL');
   const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
@@ -211,7 +250,29 @@ function normalizeMintUrl(rawUrl) {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('Mint URL must use http:// or https://');
   }
+  if (parsed.username || parsed.password) {
+    throw new Error('Mint URL must not contain embedded credentials');
+  }
+  if (parsed.protocol === 'http:' && !isLoopbackHostname(parsed.hostname)) {
+    throw new Error('Use https:// for remote mints (http:// is only allowed for loopback development mints)');
+  }
+  if (forToken) {
+    if (parsed.protocol !== 'https:') {
+      throw new Error('Token mint URLs must use https:// (join local mints explicitly first)');
+    }
+    if (isPrivateHostname(parsed.hostname)) {
+      throw new Error('Token mint URL points to a private/loopback host — join that mint explicitly first');
+    }
+  }
   return candidate.replace(/\/+$/, '');
+}
+
+function normalizeFederationId(raw) {
+  const id = String(raw ?? '').trim().toLowerCase();
+  if (!/^[0-9a-f]{16,128}$/.test(id)) {
+    throw new Error('Invalid federation ID');
+  }
+  return id;
 }
 
 function stripEcashUriPrefix(raw) {
@@ -219,6 +280,28 @@ function stripEcashUriPrefix(raw) {
     .trim()
     .replace(/^(scruple:\/\/ecash\/|scruple:ecash:|scruple:|ecash:|scash:)/i, '')
     .trim();
+}
+
+async function ecashStoragePass(network, masterSeedHex) {
+  const contextHex = bytesToHex(
+    new TextEncoder().encode(`scrumple-ecash-storage-v2:${network}:${masterSeedHex}`),
+  );
+  return blake3DomainHash('scrumple-ecash-storage-v2', contextHex);
+}
+
+async function legacyEcashStoragePass(masterSeedHex) {
+  return blake3DomainHash('scrumple-ecash-storage-v1', masterSeedHex);
+}
+
+async function createEcashStorage(network, masterSeedHex, version = 2) {
+  const pass =
+    version === 1
+      ? await legacyEcashStoragePass(masterSeedHex)
+      : await ecashStoragePass(network, masterSeedHex);
+  return new EncryptedStorageAdapter(
+    new ChromeStorageAdapter(chrome.storage.local, `scrumple-ecash-${network}-`),
+    pass,
+  );
 }
 
 async function getEcashWalletForNetwork(network) {
@@ -229,22 +312,41 @@ async function getEcashWalletForNetwork(network) {
   const net = VALID_NETWORKS.includes(network) ? network : 'devnet';
   const existing = ecashWalletCache.get(net);
   if (existing) return existing;
+  const seed = unlockedMasterSeedHex;
 
   const initPromise = (async () => {
-    const storagePass = await blake3DomainHash('scrumple-ecash-storage-v1', unlockedMasterSeedHex);
-    const storage = new EncryptedStorageAdapter(
-      new ChromeStorageAdapter(chrome.storage.local, `scrumple-ecash-${net}-`),
-      storagePass,
-    );
-    const loaded = await EcashWallet.load({ network: net, storage, storageKey: 'wallet' });
-    return (
-      loaded ||
-      (await EcashWallet.fromMasterSeed(unlockedMasterSeedHex, {
+    const inner = new ChromeStorageAdapter(chrome.storage.local, `scrumple-ecash-${net}-`);
+    const storage = await createEcashStorage(net, seed, 2);
+    const raw = await inner.get('wallet');
+    if (!raw) {
+      return await EcashWallet.fromMasterSeed(seed, {
         network: net,
         storage,
         storageKey: 'wallet',
-      }))
-    );
+      });
+    }
+    try {
+      const loaded = await EcashWallet.load({ network: net, storage, storageKey: 'wallet' });
+      if (loaded) return loaded;
+    } catch {
+      // Attempt one-time migration from the v1 key derivation below.
+    }
+    const legacyStorage = await createEcashStorage(net, seed, 1);
+    try {
+      const legacy = await EcashWallet.load({
+        network: net,
+        storage: legacyStorage,
+        storageKey: 'wallet',
+      });
+      if (legacy) {
+        legacy.storage = storage;
+        await legacy.save();
+        return legacy;
+      }
+    } catch {
+      // fall through to error
+    }
+    throw new Error('Failed to decrypt stored eCash wallet (corrupt data or wrong seed)');
   })();
   ecashWalletCache.set(net, initPromise);
   try {
@@ -255,22 +357,55 @@ async function getEcashWalletForNetwork(network) {
   }
 }
 
+async function getEcashActivityAdapter(network) {
+  if (!unlockedMasterSeedHex) return null;
+  const pass = await ecashStoragePass(network, unlockedMasterSeedHex);
+  return new EncryptedStorageAdapter(
+    new ChromeStorageAdapter(chrome.storage.local, `scrumple-ecash-activity-${network}-`),
+    pass,
+  );
+}
+
 async function recordEcashActivity(network, entry) {
-  const key = `ecashActivity_${network}`;
-  const stored = await chrome.storage.local.get([key]);
-  const list = Array.isArray(stored[key]) ? stored[key] : [];
+  const adapter = await getEcashActivityAdapter(network);
+  const list = await getEcashActivity(network);
   const next = [
     { ...entry, timestamp: entry.timestamp || Math.floor(Date.now() / 1000) },
     ...list,
   ].slice(0, 40);
-  await chrome.storage.local.set({ [key]: next });
+  if (adapter) {
+    await adapter.set('activity', JSON.stringify(next));
+  } else {
+    await chrome.storage.local.set({ [`ecashActivity_${network}`]: next });
+  }
   return next;
 }
 
 async function getEcashActivity(network) {
-  const key = `ecashActivity_${network}`;
-  const stored = await chrome.storage.local.get([key]);
-  return Array.isArray(stored[key]) ? stored[key] : [];
+  const adapter = await getEcashActivityAdapter(network);
+  if (adapter) {
+    try {
+      const raw = await adapter.get('activity');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // fall back to legacy plaintext key
+    }
+  }
+  const legacyKey = `ecashActivity_${network}`;
+  const stored = await chrome.storage.local.get([legacyKey]);
+  const legacy = Array.isArray(stored[legacyKey]) ? stored[legacyKey] : [];
+  if (adapter && legacy.length > 0) {
+    try {
+      await adapter.set('activity', JSON.stringify(legacy));
+      await chrome.storage.local.remove(legacyKey);
+    } catch {
+      // keep legacy if migration write fails
+    }
+  }
+  return legacy;
 }
 
 // Pending user approval prompts: reqId -> { resolve, reject, windowId, meta }
@@ -1648,35 +1783,41 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!unlockedSecretKey || !unlockedMasterSeedHex) {
           throw new Error('Wallet is locked. Unlock it first.');
         }
-        const fedId = String(msg.federationId || '').trim().toLowerCase();
-        if (!fedId) throw new Error('Missing federationId');
+        const fedId = normalizeFederationId(msg.federationId);
         const net = state.network;
-        const storagePass = await blake3DomainHash('scrumple-ecash-storage-v1', unlockedMasterSeedHex);
-        const storage = new EncryptedStorageAdapter(
-          new ChromeStorageAdapter(chrome.storage.local, `scrumple-ecash-${net}-`),
-          storagePass,
-        );
-        const raw = await storage.get('wallet');
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (parsed.federations && typeof parsed.federations === 'object') {
-            delete parsed.federations[fedId];
+        const wallet = await getEcashWalletForNetwork(net);
+        await wallet.mutex.run(async () => {
+          const storage = await createEcashStorage(net, unlockedMasterSeedHex, 2);
+          const raw = await storage.get('wallet');
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed.federations && typeof parsed.federations === 'object') {
+              delete parsed.federations[fedId];
+            }
+            if (parsed.noteCounters && typeof parsed.noteCounters === 'object') {
+              for (const key of Object.keys(parsed.noteCounters)) {
+                if (key.toLowerCase().startsWith(`${fedId}:`)) delete parsed.noteCounters[key];
+              }
+            }
+            if (parsed.mintClaimCounters && typeof parsed.mintClaimCounters === 'object') {
+              if (parsed.mintClaimCounters[fedId] !== undefined) delete parsed.mintClaimCounters[fedId];
+            }
+            if (Array.isArray(parsed.notes)) {
+              parsed.notes = parsed.notes.filter((n) => String(n.federationId || '').toLowerCase() !== fedId);
+            }
+            if (Array.isArray(parsed.pendingMintQuotes)) {
+              parsed.pendingMintQuotes = parsed.pendingMintQuotes.filter(
+                (q) => String(q.federationId || '').toLowerCase() !== fedId,
+              );
+            }
+            if (Array.isArray(parsed.pendingMelts)) {
+              parsed.pendingMelts = parsed.pendingMelts.filter(
+                (m) => String(m.federationId || '').toLowerCase() !== fedId,
+              );
+            }
+            await storage.set('wallet', JSON.stringify(parsed));
           }
-          if (Array.isArray(parsed.notes)) {
-            parsed.notes = parsed.notes.filter((n) => String(n.federationId || '').toLowerCase() !== fedId);
-          }
-          if (Array.isArray(parsed.pendingMintQuotes)) {
-            parsed.pendingMintQuotes = parsed.pendingMintQuotes.filter(
-              (q) => String(q.federationId || '').toLowerCase() !== fedId,
-            );
-          }
-          if (Array.isArray(parsed.pendingMelts)) {
-            parsed.pendingMelts = parsed.pendingMelts.filter(
-              (m) => String(m.federationId || '').toLowerCase() !== fedId,
-            );
-          }
-          await storage.set('wallet', JSON.stringify(parsed));
-        }
+        });
         ecashWalletCache.delete(net);
         await recordEcashActivity(net, {
           kind: 'remove',
@@ -1691,9 +1832,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       if (msg?.type === 'popup_ecashSyncMint') {
         const state = await getState();
+        const fedId = normalizeFederationId(msg.federationId);
         const wallet = await getEcashWalletForNetwork(state.network);
-        await wallet.syncFederation(msg.federationId);
-        await wallet.recoverPending(msg.federationId);
+        await wallet.syncFederation(fedId);
+        await wallet.recoverPending(fedId);
         touchActivity();
         sendResponse({ ok: true });
         return;
@@ -1701,13 +1843,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       if (msg?.type === 'popup_ecashRestoreMint') {
         const state = await getState();
+        const fedId = normalizeFederationId(msg.federationId);
         const wallet = await getEcashWalletForNetwork(state.network);
-        const rec = await wallet.restoreFromSeed(msg.federationId);
+        const rec = await wallet.restoreFromSeed(fedId);
         await recordEcashActivity(state.network, {
           kind: 'restore',
           label: 'Restored eCash from phrase',
           amountXsl: formatXsl(rec.recoveredGrains),
-          federationId: msg.federationId,
+          federationId: fedId,
           status: 'confirmed',
         });
         touchActivity();
@@ -1723,23 +1866,30 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const state = await getState();
         const wallet = await getEcashWalletForNetwork(state.network);
         const clean = stripEcashUriPrefix(msg.tokenStr);
+        if (clean.length === 0 || clean.length > MAX_ECASH_TOKEN_LENGTH) {
+          throw new Error('eCash payment code is empty or too large');
+        }
         if (!clean.startsWith('scashA')) {
           throw new Error('eCash payment code must start with scashA...');
         }
         const decoded = await wallet.inspectToken(clean);
+        const fedId = normalizeFederationId(decoded.federationId);
+        const gatewayUrl = normalizeMintUrl(decoded.gatewayUrl);
         const total = decoded.notes.reduce((a, n) => a + BigInt(n.amount), 0n);
-        let mintHost = decoded.gatewayUrl || '';
+        let mintHost = gatewayUrl;
         try {
-          mintHost = new URL(decoded.gatewayUrl).host;
+          mintHost = new URL(gatewayUrl).host;
         } catch {
           // leave as-is
         }
-        const joined = wallet.listFederations().some((f) => f.federation_id === decoded.federationId);
+        const joined = wallet
+          .listFederations()
+          .some((f) => f.federation_id.toLowerCase() === fedId);
         sendResponse({
           ok: true,
           token: {
-            federationId: decoded.federationId,
-            gatewayUrl: decoded.gatewayUrl,
+            federationId: fedId,
+            gatewayUrl,
             mintHost,
             memo: decoded.memo || '',
             amountGrains: total.toString(),
@@ -1754,18 +1904,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg?.type === 'popup_ecashSend') {
         const state = await getState();
         const wallet = await getEcashWalletForNetwork(state.network);
+        const fedId = normalizeFederationId(msg.federationId);
         const amountGrains = parseXslInput(msg.amountXsl);
-        const res = await wallet.send(msg.federationId, amountGrains, {
-          memo: (msg.memo || '').trim() || undefined,
+        const memo = typeof msg.memo === 'string' ? msg.memo.trim() : '';
+        if (memo.length > MAX_ECASH_MEMO_LENGTH) {
+          throw new Error(`Memo must be at most ${MAX_ECASH_MEMO_LENGTH} characters`);
+        }
+        const res = await wallet.send(fedId, amountGrains, {
+          memo: memo || undefined,
         });
         await recordEcashActivity(state.network, {
           kind: 'send',
-          label: msg.memo ? `Sent eCash · ${msg.memo}` : 'Sent eCash',
-          memo: (msg.memo || '').trim() || undefined,
+          label: memo ? `Sent eCash · ${memo}` : 'Sent eCash',
+          memo: memo || undefined,
           amountXsl: formatXsl(amountGrains),
           feeXsl: formatXsl(BigInt(res.feeGrains ?? 0n)),
           direction: 'out',
-          federationId: msg.federationId,
+          federationId: fedId,
           status: 'confirmed',
         });
         touchActivity();
@@ -1782,18 +1937,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const state = await getState();
         const wallet = await getEcashWalletForNetwork(state.network);
         const clean = stripEcashUriPrefix(msg.tokenStr);
+        if (clean.length === 0 || clean.length > MAX_ECASH_TOKEN_LENGTH) {
+          throw new Error('eCash payment code is empty or too large');
+        }
         if (!clean.startsWith('scashA')) {
           throw new Error('eCash payment code must start with scashA...');
         }
-        let inspectedMemo = '';
-        try {
-          const decoded = await wallet.inspectToken(clean);
-          inspectedMemo = decoded.memo || '';
-        } catch {
-          // ignore
+        const decoded = await wallet.inspectToken(clean);
+        const fedId = normalizeFederationId(decoded.federationId);
+        const inspectedMemo = decoded.memo || '';
+        const alreadyJoined = wallet
+          .listFederations()
+          .some((f) => f.federation_id.toLowerCase() === fedId);
+        if (!alreadyJoined && msg.autoJoin) {
+          normalizeMintUrl(decoded.gatewayUrl, { forToken: true });
         }
         const res = await wallet.receive(clean, {
-          autoJoinFederation: Boolean(msg.autoJoin),
+          autoJoinFederation: Boolean(msg.autoJoin && !alreadyJoined),
         });
         const credited = BigInt(res.creditedGrains ?? res.receivedGrains ?? 0n);
         await recordEcashActivity(state.network, {
@@ -1819,15 +1979,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg?.type === 'popup_ecashRequestDeposit') {
         const state = await getState();
         const wallet = await getEcashWalletForNetwork(state.network);
+        const fedId = normalizeFederationId(msg.federationId);
         const amountGrains = parseXslInput(msg.amountXsl);
-        const quote = await wallet.requestMintQuote(msg.federationId, amountGrains);
+        const quote = await wallet.requestMintQuote(fedId, amountGrains);
         await recordEcashActivity(state.network, {
           kind: 'deposit',
           label: 'Deposit L1 → eCash',
           amountXsl: formatXsl(amountGrains),
           direction: 'in',
           quoteId: quote.quote_id,
-          federationId: msg.federationId,
+          federationId: fedId,
           status: quote.state || 'UNPAID',
         });
         touchActivity();
@@ -1849,7 +2010,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg?.type === 'popup_ecashCheckDeposit') {
         const state = await getState();
         const wallet = await getEcashWalletForNetwork(state.network);
-        const quote = await wallet.pollMintQuote(msg.federationId, msg.quoteId);
+        const fedId = normalizeFederationId(msg.federationId);
+        const quoteId = String(msg.quoteId || '').trim();
+        if (!quoteId) throw new Error('Missing quoteId');
+        const quote = await wallet.pollMintQuote(fedId, quoteId);
         touchActivity();
         sendResponse({
           ok: true,
@@ -1869,15 +2033,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg?.type === 'popup_ecashClaimDeposit') {
         const state = await getState();
         const wallet = await getEcashWalletForNetwork(state.network);
-        const notes = await wallet.claimMintQuote(msg.federationId, msg.quoteId);
+        const fedId = normalizeFederationId(msg.federationId);
+        const quoteId = String(msg.quoteId || '').trim();
+        if (!quoteId) throw new Error('Missing quoteId');
+        const notes = await wallet.claimMintQuote(fedId, quoteId);
         const total = notes.reduce((a, n) => a + BigInt(n.amount), 0n);
         await recordEcashActivity(state.network, {
           kind: 'deposit',
           label: 'Added deposit to eCash',
           amountXsl: formatXsl(total),
           direction: 'in',
-          quoteId: msg.quoteId,
-          federationId: msg.federationId,
+          quoteId,
+          federationId: fedId,
           status: 'confirmed',
         });
         touchActivity();
@@ -1892,19 +2059,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg?.type === 'popup_ecashWithdraw') {
         const state = await getState();
         const wallet = await getEcashWalletForNetwork(state.network);
+        const fedId = normalizeFederationId(msg.federationId);
         const dest = await parseAddress(String(msg.toAddress || '').trim(), state.network);
         const normalizedTo = await formatAddressBech32m(state.network, dest.version, dest.addrHashHex);
         const amountGrains = parseXslInput(msg.amountXsl);
         const speed = msg.speed === 'immediate' ? 'immediate' : 'batched';
-        const quote = await wallet.requestMeltQuote(msg.federationId, normalizedTo, amountGrains, speed);
-        const meltResp = await wallet.melt(msg.federationId, quote);
+        const quote = await wallet.requestMeltQuote(fedId, normalizedTo, amountGrains, speed);
+        const meltResp = await wallet.melt(fedId, quote);
         await recordEcashActivity(state.network, {
           kind: 'withdraw',
           label: 'Withdraw eCash → L1',
           amountXsl: formatXsl(amountGrains),
           direction: 'out',
           quoteId: quote.quote_id,
-          federationId: msg.federationId,
+          federationId: fedId,
           status: meltResp.state || 'PENDING',
         });
         touchActivity();
@@ -1921,7 +2089,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg?.type === 'popup_ecashCheckWithdraw') {
         const state = await getState();
         const wallet = await getEcashWalletForNetwork(state.network);
-        const quote = await wallet.pollMeltQuote(msg.federationId, msg.quoteId);
+        const fedId = normalizeFederationId(msg.federationId);
+        const quoteId = String(msg.quoteId || '').trim();
+        if (!quoteId) throw new Error('Missing quoteId');
+        const quote = await wallet.pollMeltQuote(fedId, quoteId);
         touchActivity();
         sendResponse({ ok: true, quoteId: quote.quote_id, state: quote.state });
         return;

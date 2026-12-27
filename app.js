@@ -393,6 +393,8 @@ let selectedFederationId = null;
 let ecashUnit = 'xsl';
 let activeDepositQuote = null;
 let wdSpeed = 'batched';
+let lastInspectedToken = '';
+let lastInspectedResult = null;
 
 function switchWalletLayer(layer) {
   activeLayer = layer;
@@ -944,12 +946,27 @@ els.ecashSendBtn?.addEventListener('click', () => {
 
 els.ecashCopyTokenBtn?.addEventListener('click', () => copyText(els.ecashSendToken.value, 'Payment code copied!'));
 
+els.ecashRecvToken?.addEventListener('input', () => {
+  if (els.ecashRecvToken.value.trim() !== lastInspectedToken) {
+    els.ecashRecvPreview.classList.add('hidden');
+    els.ecashAutoJoinWrap.classList.add('hidden');
+    els.ecashAutoJoinCheck.checked = false;
+    lastInspectedResult = null;
+  }
+});
+
 els.ecashInspectBtn?.addEventListener('click', () => {
   const tokenStr = els.ecashRecvToken.value.trim();
   if (!tokenStr) return showStatus(false, 'Paste a payment code first');
   chrome.runtime.sendMessage({ type: 'popup_ecashInspectToken', tokenStr }, (res) => {
-    if (!res?.ok) return showStatus(false, res?.error || 'Invalid payment code');
+    if (!res?.ok) {
+      lastInspectedToken = '';
+      lastInspectedResult = null;
+      return showStatus(false, res?.error || 'Invalid payment code');
+    }
     const t = res.token;
+    lastInspectedToken = tokenStr;
+    lastInspectedResult = t;
     els.ecashRecvPreview.textContent = [
       `Amount: ${t.amountXsl} XSL (${t.noteCount} note(s))`,
       `Mint:   ${t.mintHost}`,
@@ -967,6 +984,9 @@ els.ecashInspectBtn?.addEventListener('click', () => {
 els.ecashRecvBtn?.addEventListener('click', () => {
   const tokenStr = els.ecashRecvToken.value.trim();
   if (!tokenStr) return showStatus(false, 'Paste a payment code first');
+  if (!lastInspectedResult || tokenStr !== lastInspectedToken) {
+    return showStatus(false, 'Click Inspect Code and review the mint, amount, and memo first');
+  }
   const origLabel = els.ecashRecvBtn.textContent;
   els.ecashRecvBtn.disabled = true;
   els.ecashRecvBtn.textContent = 'Generating STARK proof...';
@@ -981,6 +1001,8 @@ els.ecashRecvBtn?.addEventListener('click', () => {
       els.ecashRecvPreview.classList.add('hidden');
       els.ecashAutoJoinWrap.classList.add('hidden');
       els.ecashAutoJoinCheck.checked = false;
+      lastInspectedToken = '';
+      lastInspectedResult = null;
       selectedFederationId = res.federationId;
       showEcashPanel(null);
       showStatus(true, `Received ${res.amountXsl} XSL into eCash!`);
