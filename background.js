@@ -485,7 +485,13 @@ chrome.windows.onRemoved.addListener((windowId) => {
 async function promptUserApproval(meta) {
   const reqId = crypto.randomUUID();
   return new Promise((resolve, reject) => {
-    pendingApprovals.set(reqId, { resolve, reject, windowId: null, meta });
+    pendingApprovals.set(reqId, {
+      resolve,
+      reject,
+      windowId: null,
+      meta,
+      createdAt: Date.now(),
+    });
     chrome.windows.create(
       {
         url: chrome.runtime.getURL(`approve.html?reqId=${encodeURIComponent(reqId)}`),
@@ -749,6 +755,41 @@ async function fetchWithTimeout(url, timeoutMs) {
   }
 }
 
+const APPROVAL_TTL_MS = 5 * 60_000;
+
+async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return bytesToHex(new Uint8Array(digest));
+}
+
+async function resolveSenderOrigin(sender) {
+  const explicitOrigin = typeof sender?.origin === 'string' ? sender.origin : '';
+  if (explicitOrigin && explicitOrigin !== 'null') {
+    return { key: explicitOrigin, display: explicitOrigin };
+  }
+  const rawUrl = typeof sender?.url === 'string' ? sender.url : '';
+  if (!rawUrl) return { key: '', display: 'unknown origin' };
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.origin && parsed.origin !== 'null') {
+      return { key: parsed.origin, display: parsed.origin };
+    }
+  } catch {
+    // fall back to opaque URL-derived identity
+  }
+  let hash = '';
+  try {
+    hash = await sha256Hex(rawUrl);
+  } catch {
+    hash = rawUrl.slice(0, 64);
+  }
+  const shortUrl = rawUrl.length > 120 ? `${rawUrl.slice(0, 111)}…` : rawUrl;
+  return {
+    key: `opaque:${hash}`,
+    display: `opaque origin (${shortUrl})`,
+  };
+}
+
 function assertSenderIsExtensionPage(sender) {
   const extOrigin = `chrome-extension://${chrome.runtime.id}/`;
   const url = sender?.url || '';
@@ -905,7 +946,7 @@ async function buildAndStoreVault({ mnemonic, passphrase, network }) {
   return next;
 }
 
-async function handleInpageRpc({ origin, method, params }) {
+async function handleInpageRpc({ origin, originDisplay, method, params }) {
   const state = await getState();
 
   if (method === 'scruple_getNetwork') {
@@ -919,7 +960,8 @@ async function handleInpageRpc({ origin, method, params }) {
     const isRemembered = Boolean(origin && state.connectedOrigins.includes(origin));
     if (!isRemembered) {
       const decision = await promptUserApproval({
-        origin: origin || 'unknown',
+        kind: 'CONNECT',
+        origin: originDisplay || origin || 'unknown',
         method,
         address: state.address,
         network: state.network,
@@ -946,7 +988,8 @@ async function handleInpageRpc({ origin, method, params }) {
     const isRemembered = Boolean(origin && state.connectedOrigins.includes(origin));
     if (!isRemembered) {
       const decision = await promptUserApproval({
-        origin: origin || 'unknown',
+        kind: 'PUBLIC_KEY',
+        origin: originDisplay || origin || 'unknown',
         method,
         address: state.address,
         network: state.network,
@@ -971,7 +1014,8 @@ async function handleInpageRpc({ origin, method, params }) {
     const msgStr =
       typeof params?.message === 'string' ? params.message : JSON.stringify(params?.message ?? '');
     const decision = await promptUserApproval({
-      origin: origin || 'unknown',
+      kind: 'SIGN_MESSAGE',
+      origin: originDisplay || origin || 'unknown',
       method,
       address: state.address,
       network: state.network,
@@ -998,7 +1042,8 @@ async function handleInpageRpc({ origin, method, params }) {
     const isRemembered = Boolean(origin && state.connectedOrigins.includes(origin));
     if (!isRemembered) {
       const decision = await promptUserApproval({
-        origin: origin || 'unknown',
+        kind: 'NODE_INFO',
+        origin: originDisplay || origin || 'unknown',
         method,
         address: state.address,
         network: state.network,
@@ -1033,18 +1078,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       await hydratePendingSpent();
 
       if (msg?.type === 'scruple_rpc') {
-        let senderOrigin = '';
-        if (sender?.origin) {
-          senderOrigin = sender.origin;
-        } else if (sender?.url) {
-          try {
-            senderOrigin = new URL(sender.url).origin;
-          } catch {
-            senderOrigin = '';
-          }
-        }
+        const originInfo = await resolveSenderOrigin(sender);
         const result = await handleInpageRpc({
-          origin: senderOrigin,
+          origin: originInfo.key,
+          originDisplay: originInfo.display,
           method: msg.method,
           params: msg.params,
         });
@@ -1058,6 +1095,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg?.type === 'approve_getRequest') {
         const entry = pendingApprovals.get(msg.reqId);
         if (!entry) throw new Error('Approval request not found or expired');
+        if (Date.now() - entry.createdAt > APPROVAL_TTL_MS) {
+          pendingApprovals.delete(msg.reqId);
+          entry.reject(new Error('Approval request expired'));
+          throw new Error('Approval request expired');
+        }
         sendResponse({ ok: true, request: entry.meta });
         return;
       }
@@ -1066,7 +1108,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const entry = pendingApprovals.get(msg.reqId);
         if (entry) {
           pendingApprovals.delete(msg.reqId);
-          entry.resolve({ approved: Boolean(msg.approved), remember: Boolean(msg.remember) });
+          if (Date.now() - entry.createdAt > APPROVAL_TTL_MS) {
+            entry.reject(new Error('Approval request expired'));
+          } else {
+            entry.resolve({ approved: Boolean(msg.approved), remember: Boolean(msg.remember) });
+          }
         }
         sendResponse({ ok: true });
         return;

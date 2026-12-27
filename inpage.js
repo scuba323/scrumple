@@ -32,15 +32,19 @@
     else entry.reject(new Error(error || 'Scruple provider error'));
   });
 
+  function targetOrigin() {
+    const origin = window.location.origin;
+    return origin && origin !== 'null' ? origin : '*';
+  }
+
   function request({ method, params = {} }) {
-    const targetOrigin =
-      window.location.origin && window.location.origin !== 'null' ? window.location.origin : '*';
+    const postOrigin = targetOrigin();
     return new Promise((resolve, reject) => {
       const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
       pending.set(id, { resolve, reject });
       window.postMessage(
         { source: 'scruple-inpage-req', id, method, params },
-        targetOrigin,
+        postOrigin,
       );
       setTimeout(() => {
         if (pending.has(id)) {
