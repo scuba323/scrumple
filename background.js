@@ -50,6 +50,16 @@ async function ensureCrypto() {
   }
 }
 
+const SIGN_MESSAGE_DOMAIN = 'scrumple-signmessage-v1';
+const SIGN_MESSAGE_SCHEME = 'sqisign-r3-l1-message-v1';
+const LEGACY_SIGN_MESSAGE_SCHEME = 'sqisign-r3-l1';
+
+async function messageSigningDigest(message) {
+  const bytes = new TextEncoder().encode(String(message ?? ''));
+  const digestHex = await blake3DomainHash(SIGN_MESSAGE_DOMAIN, bytesToHex(bytes));
+  return { digestHex, byteLength: bytes.length };
+}
+
 function getProvider(state) {
   if (state.rpcCookie) {
     return new ScrupleRpcClient({
@@ -838,12 +848,14 @@ async function handleInpageRpc({ origin, method, params }) {
     if (!unlockedSecretKey) {
       throw new Error('Wallet was locked while waiting for approval.');
     }
-    const msgBytes = new TextEncoder().encode(msgStr);
-    const sigHex = await sqisignSign(bytesToHex(unlockedSecretKey), bytesToHex(msgBytes));
+    const { digestHex } = await messageSigningDigest(msgStr);
+    const sigHex = await sqisignSign(bytesToHex(unlockedSecretKey), digestHex);
     return {
       address: state.address,
       publicKey: state.publicKeyHex,
       signature: sigHex,
+      scheme: SIGN_MESSAGE_SCHEME,
+      messageDigest: digestHex,
     };
   }
 
@@ -931,19 +943,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!unlockedSecretKey) throw new Error('Wallet is locked. Unlock it first.');
         const message = typeof msg.message === 'string' ? msg.message : '';
         if (!message) throw new Error('Enter a message to sign');
-        const sigHex = await sqisignSign(
-          bytesToHex(unlockedSecretKey),
-          bytesToHex(new TextEncoder().encode(message)),
-        );
+        const { digestHex } = await messageSigningDigest(message);
+        const sigHex = await sqisignSign(bytesToHex(unlockedSecretKey), digestHex);
         touchActivity();
         sendResponse({
           ok: true,
           proof: {
-            scheme: 'sqisign-r3-l1',
+            scheme: SIGN_MESSAGE_SCHEME,
             address: state.address,
             network: state.network,
             publicKey: state.publicKeyHex,
             message,
+            messageDigest: digestHex,
             signature: sigHex,
           },
         });
@@ -983,9 +994,30 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             break;
           }
         }
+        const scheme = typeof p.scheme === 'string' && p.scheme ? p.scheme : LEGACY_SIGN_MESSAGE_SCHEME;
+        result.scheme = scheme;
+        let verifyMessageHex;
+        if (scheme === SIGN_MESSAGE_SCHEME) {
+          const { digestHex } = await messageSigningDigest(p.message);
+          if (
+            typeof p.messageDigest === 'string' &&
+            p.messageDigest.toLowerCase() !== digestHex
+          ) {
+            result.reason = 'messageDigest does not match message bytes';
+            sendResponse(result);
+            return;
+          }
+          verifyMessageHex = digestHex;
+        } else if (scheme === LEGACY_SIGN_MESSAGE_SCHEME) {
+          verifyMessageHex = bytesToHex(new TextEncoder().encode(p.message));
+        } else {
+          result.reason = `Unsupported proof scheme: ${scheme}`;
+          sendResponse(result);
+          return;
+        }
         result.signatureValid = await sqisignVerify(
           p.publicKey,
-          bytesToHex(new TextEncoder().encode(p.message)),
+          verifyMessageHex,
           p.signature,
         );
         result.valid = result.addressMatches && result.signatureValid;

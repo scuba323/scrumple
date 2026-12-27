@@ -43,8 +43,18 @@ const info = await window.scruple.getNodeInfo();
 Always opens a confirmation popup regardless of whether the origin is already connected. Returns a verifiable SQIsign Round-3 signature.
 
 ```js
-const { address, publicKey, signature } = await window.scruple.signMessage('Sign in to Example');
+const { address, publicKey, signature, scheme, messageDigest } =
+  await window.scruple.signMessage('Sign in to Example');
 ```
+
+Message signatures are domain-separated from transaction sighashes. For `scheme === 'sqisign-r3-l1-message-v1'`, the signed 32-byte digest is:
+
+```js
+digestHex = blake3DomainHash('scrumple-signmessage-v1', utf8Hex(message));
+// verify with sqisignVerify(publicKey, digestHex, signature)
+```
+
+Legacy proofs with scheme `sqisign-r3-l1` (or missing scheme) signed the raw UTF-8 message bytes and remain verifiable in the wallet's verify UI.
 
 ## Events
 
