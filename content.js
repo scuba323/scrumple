@@ -1,6 +1,8 @@
 (() => {
-  const TARGET_ORIGIN =
-    window.location.origin && window.location.origin !== 'null' ? window.location.origin : '*';
+  function targetOrigin() {
+    const origin = window.location.origin;
+    return origin && origin !== 'null' ? origin : '*';
+  }
 
   const script = document.createElement('script');
   script.src = chrome.runtime.getURL('inpage.js');
@@ -10,6 +12,10 @@
 
   window.addEventListener('message', (event) => {
     if (event.source !== window || !event.data || event.data.source !== 'scruple-inpage-req') {
+      return;
+    }
+    const pageOrigin = window.location.origin;
+    if (pageOrigin && pageOrigin !== 'null' && event.origin !== pageOrigin) {
       return;
     }
     const { id, method, params } = event.data;
@@ -22,7 +28,7 @@
           ok: false,
           error: 'Scrumple extension was reloaded — please refresh this page.',
         },
-        TARGET_ORIGIN,
+        targetOrigin(),
       );
       return;
     }
@@ -35,7 +41,7 @@
           if (err) {
             window.postMessage(
               { source: 'scruple-ext-res', id, ok: false, error: err.message },
-              TARGET_ORIGIN,
+              targetOrigin(),
             );
             return;
           }
@@ -47,7 +53,7 @@
               result: response?.result,
               error: response?.error,
             },
-            TARGET_ORIGIN,
+            targetOrigin(),
           );
         },
       );
@@ -59,7 +65,7 @@
           ok: false,
           error: 'Scrumple extension was reloaded — please refresh this page.',
         },
-        TARGET_ORIGIN,
+        targetOrigin(),
       );
     }
   });
@@ -68,7 +74,7 @@
     if (msg?.type === 'scruple_event') {
       window.postMessage(
         { source: 'scruple-ext-res', pushEvent: msg.event, payload: msg.payload },
-        TARGET_ORIGIN,
+        targetOrigin(),
       );
     }
   });

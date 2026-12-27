@@ -3,6 +3,8 @@ import {
   DUST_FLOOR_GRAINS,
   EcashWallet,
   EncryptedStorageAdapter,
+  MAX_TX_IO,
+  MAX_TX_SIZE,
   MIN_RELAY_FEE_PER_BYTE,
   NETWORK_CONFIGS,
   SQISIGN_PK_LEN,
@@ -48,6 +50,16 @@ async function ensureCrypto() {
   }
 }
 
+const SIGN_MESSAGE_DOMAIN = 'scrumple-signmessage-v1';
+const SIGN_MESSAGE_SCHEME = 'sqisign-r3-l1-message-v1';
+const LEGACY_SIGN_MESSAGE_SCHEME = 'sqisign-r3-l1';
+
+async function messageSigningDigest(message) {
+  const bytes = new TextEncoder().encode(String(message ?? ''));
+  const digestHex = await blake3DomainHash(SIGN_MESSAGE_DOMAIN, bytesToHex(bytes));
+  return { digestHex, byteLength: bytes.length };
+}
+
 function getProvider(state) {
   if (state.rpcCookie) {
     return new ScrupleRpcClient({
@@ -61,6 +73,46 @@ function getProvider(state) {
     transport: 'http',
     expectedNetwork: state.network,
   });
+}
+
+async function getChainPolicy(provider) {
+  let dustFloor = DUST_FLOOR_GRAINS;
+  let feeRatePerByte = MIN_RELAY_FEE_PER_BYTE;
+  try {
+    const info = await provider.getChainInfo();
+    if (info?.dustFloor != null) dustFloor = BigInt(info.dustFloor);
+    if (
+      info?.minRelayFeePerByte != null &&
+      BigInt(info.minRelayFeePerByte) >= BigInt(MIN_RELAY_FEE_PER_BYTE)
+    ) {
+      feeRatePerByte = BigInt(info.minRelayFeePerByte);
+    }
+  } catch {
+    // Fall back to protocol minimums; the subsequent UTXO/broadcast call reports connectivity errors.
+  }
+  return { dustFloor, feeRatePerByte };
+}
+
+async function describeApprovalOutputs(network, outputs) {
+  const described = [];
+  let totalOut = 0n;
+  for (const o of outputs) {
+    const amount = BigInt(o.amount);
+    totalOut += amount;
+    let address = '';
+    try {
+      address = await formatAddressBech32m(network, o.addr_version, o.addr_hash);
+    } catch {
+      address = o.addr_hash;
+    }
+    described.push({
+      address,
+      amountXsl: formatXsl(amount),
+      amountGrains: amount.toString(),
+      addrVersion: o.addr_version,
+    });
+  }
+  return { outputs: described, totalOut };
 }
 
 const VALID_NETWORKS = Object.keys(NETWORK_CONFIGS);
@@ -96,6 +148,43 @@ const DEFAULT_STATE = {
   connectedOrigins: [],
 };
 
+const MIN_PASSPHRASE_LENGTH = 8;
+const AUTO_LOCK_ALARM = 'scrumple-auto-lock';
+const RPC_COOKIE_MASK = '••••••••';
+const SQISIGN_SK_LEN = 270;
+
+function assertPassphraseStrength(passphrase, label = 'Passphrase') {
+  const pass = String(passphrase ?? '');
+  if (pass.length < MIN_PASSPHRASE_LENGTH) {
+    throw new Error(`${label} must be at least ${MIN_PASSPHRASE_LENGTH} characters`);
+  }
+  if (new Set(pass).size < 3) {
+    throw new Error(`${label} is too repetitive — use a less predictable passphrase`);
+  }
+}
+
+function ensureAutoLockAlarm() {
+  try {
+    chrome.alarms?.create(AUTO_LOCK_ALARM, { periodInMinutes: 1 });
+  } catch {
+    // alarms unavailable in some test environments
+  }
+}
+
+function clearAutoLockAlarm() {
+  try {
+    chrome.alarms?.clear(AUTO_LOCK_ALARM);
+  } catch {
+    // ignore
+  }
+}
+
+try {
+  chrome.storage?.session?.setAccessLevel?.({ accessLevel: 'TRUSTED_CONTEXTS' })?.catch?.(() => {});
+} catch {
+  // ignore unsupported session access-level API
+}
+
 // Ephemeral in-memory secret while unlocked (persisted only in chrome.storage.session for SW sleep)
 let unlockedSecretKey = null; // Uint8Array
 let unlockedMasterSeedHex = null; // string (used for SIP-0002 eCash HD derivation & encrypted slot key)
@@ -103,8 +192,47 @@ let lastActivityAt = 0;
 
 // Cached per-network EcashWallet instances (cleared on lock/reset)
 const ecashWalletCache = new Map();
+const MAX_ECASH_TOKEN_LENGTH = 262144;
+const MAX_ECASH_MEMO_LENGTH = 512;
 
-function normalizeMintUrl(rawUrl) {
+function isLoopbackHostname(hostname) {
+  const host = String(hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+}
+
+function isPrivateHostname(hostname) {
+  const host = String(hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
+    return true;
+  }
+  const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (m) {
+    const octets = m.slice(1).map(Number);
+    if (octets.some((n) => n > 255)) return true;
+    const [a, b] = octets;
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      a >= 224
+    );
+  }
+  if (host.includes(':')) {
+    return (
+      host === '::1' ||
+      host === '::' ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('fe80')
+    );
+  }
+  return false;
+}
+
+function normalizeMintUrl(rawUrl, { forToken = false } = {}) {
   const trimmed = String(rawUrl || '').trim();
   if (!trimmed) throw new Error('Enter a mint gateway URL');
   const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
@@ -122,7 +250,29 @@ function normalizeMintUrl(rawUrl) {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('Mint URL must use http:// or https://');
   }
+  if (parsed.username || parsed.password) {
+    throw new Error('Mint URL must not contain embedded credentials');
+  }
+  if (parsed.protocol === 'http:' && !isLoopbackHostname(parsed.hostname)) {
+    throw new Error('Use https:// for remote mints (http:// is only allowed for loopback development mints)');
+  }
+  if (forToken) {
+    if (parsed.protocol !== 'https:') {
+      throw new Error('Token mint URLs must use https:// (join local mints explicitly first)');
+    }
+    if (isPrivateHostname(parsed.hostname)) {
+      throw new Error('Token mint URL points to a private/loopback host — join that mint explicitly first');
+    }
+  }
   return candidate.replace(/\/+$/, '');
+}
+
+function normalizeFederationId(raw) {
+  const id = String(raw ?? '').trim().toLowerCase();
+  if (!/^[0-9a-f]{16,128}$/.test(id)) {
+    throw new Error('Invalid federation ID');
+  }
+  return id;
 }
 
 function stripEcashUriPrefix(raw) {
@@ -130,6 +280,28 @@ function stripEcashUriPrefix(raw) {
     .trim()
     .replace(/^(scruple:\/\/ecash\/|scruple:ecash:|scruple:|ecash:|scash:)/i, '')
     .trim();
+}
+
+async function ecashStoragePass(network, masterSeedHex) {
+  const contextHex = bytesToHex(
+    new TextEncoder().encode(`scrumple-ecash-storage-v2:${network}:${masterSeedHex}`),
+  );
+  return blake3DomainHash('scrumple-ecash-storage-v2', contextHex);
+}
+
+async function legacyEcashStoragePass(masterSeedHex) {
+  return blake3DomainHash('scrumple-ecash-storage-v1', masterSeedHex);
+}
+
+async function createEcashStorage(network, masterSeedHex, version = 2) {
+  const pass =
+    version === 1
+      ? await legacyEcashStoragePass(masterSeedHex)
+      : await ecashStoragePass(network, masterSeedHex);
+  return new EncryptedStorageAdapter(
+    new ChromeStorageAdapter(chrome.storage.local, `scrumple-ecash-${network}-`),
+    pass,
+  );
 }
 
 async function getEcashWalletForNetwork(network) {
@@ -140,22 +312,41 @@ async function getEcashWalletForNetwork(network) {
   const net = VALID_NETWORKS.includes(network) ? network : 'devnet';
   const existing = ecashWalletCache.get(net);
   if (existing) return existing;
+  const seed = unlockedMasterSeedHex;
 
   const initPromise = (async () => {
-    const storagePass = await blake3DomainHash('scrumple-ecash-storage-v1', unlockedMasterSeedHex);
-    const storage = new EncryptedStorageAdapter(
-      new ChromeStorageAdapter(chrome.storage.local, `scrumple-ecash-${net}-`),
-      storagePass,
-    );
-    const loaded = await EcashWallet.load({ network: net, storage, storageKey: 'wallet' });
-    return (
-      loaded ||
-      (await EcashWallet.fromMasterSeed(unlockedMasterSeedHex, {
+    const inner = new ChromeStorageAdapter(chrome.storage.local, `scrumple-ecash-${net}-`);
+    const storage = await createEcashStorage(net, seed, 2);
+    const raw = await inner.get('wallet');
+    if (!raw) {
+      return await EcashWallet.fromMasterSeed(seed, {
         network: net,
         storage,
         storageKey: 'wallet',
-      }))
-    );
+      });
+    }
+    try {
+      const loaded = await EcashWallet.load({ network: net, storage, storageKey: 'wallet' });
+      if (loaded) return loaded;
+    } catch {
+      // Attempt one-time migration from the v1 key derivation below.
+    }
+    const legacyStorage = await createEcashStorage(net, seed, 1);
+    try {
+      const legacy = await EcashWallet.load({
+        network: net,
+        storage: legacyStorage,
+        storageKey: 'wallet',
+      });
+      if (legacy) {
+        legacy.storage = storage;
+        await legacy.save();
+        return legacy;
+      }
+    } catch {
+      // fall through to error
+    }
+    throw new Error('Failed to decrypt stored eCash wallet (corrupt data or wrong seed)');
   })();
   ecashWalletCache.set(net, initPromise);
   try {
@@ -166,28 +357,63 @@ async function getEcashWalletForNetwork(network) {
   }
 }
 
+async function getEcashActivityAdapter(network) {
+  if (!unlockedMasterSeedHex) return null;
+  const pass = await ecashStoragePass(network, unlockedMasterSeedHex);
+  return new EncryptedStorageAdapter(
+    new ChromeStorageAdapter(chrome.storage.local, `scrumple-ecash-activity-${network}-`),
+    pass,
+  );
+}
+
 async function recordEcashActivity(network, entry) {
-  const key = `ecashActivity_${network}`;
-  const stored = await chrome.storage.local.get([key]);
-  const list = Array.isArray(stored[key]) ? stored[key] : [];
+  const adapter = await getEcashActivityAdapter(network);
+  const list = await getEcashActivity(network);
   const next = [
     { ...entry, timestamp: entry.timestamp || Math.floor(Date.now() / 1000) },
     ...list,
   ].slice(0, 40);
-  await chrome.storage.local.set({ [key]: next });
+  if (adapter) {
+    await adapter.set('activity', JSON.stringify(next));
+  } else {
+    await chrome.storage.local.set({ [`ecashActivity_${network}`]: next });
+  }
   return next;
 }
 
 async function getEcashActivity(network) {
-  const key = `ecashActivity_${network}`;
-  const stored = await chrome.storage.local.get([key]);
-  return Array.isArray(stored[key]) ? stored[key] : [];
+  const adapter = await getEcashActivityAdapter(network);
+  if (adapter) {
+    try {
+      const raw = await adapter.get('activity');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // fall back to legacy plaintext key
+    }
+  }
+  const legacyKey = `ecashActivity_${network}`;
+  const stored = await chrome.storage.local.get([legacyKey]);
+  const legacy = Array.isArray(stored[legacyKey]) ? stored[legacyKey] : [];
+  if (adapter && legacy.length > 0) {
+    try {
+      await adapter.set('activity', JSON.stringify(legacy));
+      await chrome.storage.local.remove(legacyKey);
+    } catch {
+      // keep legacy if migration write fails
+    }
+  }
+  return legacy;
 }
 
 // Pending user approval prompts: reqId -> { resolve, reject, windowId, meta }
 const pendingApprovals = new Map();
 // Unconfirmed spent outpoints keyed by network ("height:txIndex:outIndex") to avoid cross-network collisions
 const pendingSpentByNetwork = new Map();
+const PENDING_SPENT_STORAGE_KEY = 'pendingSpent_v1';
+let pendingSpentHydrated = false;
 
 function getPendingSpentSet(network) {
   const net = VALID_NETWORKS.includes(network) ? network : 'devnet';
@@ -197,6 +423,54 @@ function getPendingSpentSet(network) {
     pendingSpentByNetwork.set(net, set);
   }
   return set;
+}
+
+async function hydratePendingSpent() {
+  if (pendingSpentHydrated) return;
+  try {
+    const stored = await chrome.storage.local.get([PENDING_SPENT_STORAGE_KEY]);
+    const raw = stored[PENDING_SPENT_STORAGE_KEY];
+    if (raw && typeof raw === 'object') {
+      for (const net of VALID_NETWORKS) {
+        const arr = raw[net];
+        if (Array.isArray(arr)) {
+          pendingSpentByNetwork.set(
+            net,
+            new Set(arr.filter((entry) => typeof entry === 'string' && entry.length > 0)),
+          );
+        }
+      }
+    }
+  } catch {
+    // ignore corrupt pending-spend state
+  }
+  pendingSpentHydrated = true;
+}
+
+async function persistPendingSpent() {
+  const serialized = {};
+  for (const [net, set] of pendingSpentByNetwork.entries()) {
+    serialized[net] = [...set];
+  }
+  await chrome.storage.local.set({ [PENDING_SPENT_STORAGE_KEY]: serialized });
+}
+
+async function addPendingSpent(network, keys) {
+  const set = getPendingSpentSet(network);
+  for (const key of keys) set.add(key);
+  await persistPendingSpent();
+}
+
+async function removePendingSpent(network, keys) {
+  const set = getPendingSpentSet(network);
+  for (const key of keys) set.delete(key);
+  await persistPendingSpent();
+}
+
+async function clearPendingSpentStorage() {
+  pendingSpentByNetwork.clear();
+  pendingSpentHydrated = true;
+  await chrome.storage.local.remove(PENDING_SPENT_STORAGE_KEY);
 }
 
 chrome.windows.onRemoved.addListener((windowId) => {
@@ -211,7 +485,13 @@ chrome.windows.onRemoved.addListener((windowId) => {
 async function promptUserApproval(meta) {
   const reqId = crypto.randomUUID();
   return new Promise((resolve, reject) => {
-    pendingApprovals.set(reqId, { resolve, reject, windowId: null, meta });
+    pendingApprovals.set(reqId, {
+      resolve,
+      reject,
+      windowId: null,
+      meta,
+      createdAt: Date.now(),
+    });
     chrome.windows.create(
       {
         url: chrome.runtime.getURL(`approve.html?reqId=${encodeURIComponent(reqId)}`),
@@ -241,7 +521,9 @@ async function persistUnlockedSession() {
       unlockedMasterSeedHex: unlockedMasterSeedHex || '',
       lastActivityAt,
     });
+    ensureAutoLockAlarm();
   } else {
+    clearAutoLockAlarm();
     await chrome.storage.session.remove([
       'unlockedSecretKeyHex',
       'unlockedMasterSeedHex',
@@ -274,13 +556,15 @@ async function lockInMemory() {
   unlockedMasterSeedHex = null;
   lastActivityAt = 0;
   ecashWalletCache.clear();
+  clearAutoLockAlarm();
   await persistUnlockedSession();
 }
 
 async function checkAutoLock() {
   if (!unlockedSecretKey) return;
   const state = await getState();
-  const mins = Number(state.autoLockMinutes ?? 15);
+  const rawMins = Number(state.autoLockMinutes ?? 15);
+  const mins = Number.isFinite(rawMins) ? rawMins : 15;
   if (mins > 0 && lastActivityAt > 0 && Date.now() - lastActivityAt > mins * 60_000) {
     await lockInMemory();
   }
@@ -292,7 +576,22 @@ function touchActivity() {
     if (chrome.storage?.session) {
       chrome.storage.session.set({ lastActivityAt }).catch(() => {});
     }
+    ensureAutoLockAlarm();
   }
+}
+
+if (chrome.alarms?.onAlarm) {
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name !== AUTO_LOCK_ALARM) return;
+    (async () => {
+      try {
+        await hydrateUnlockedSession();
+        await checkAutoLock();
+      } catch (err) {
+        console.error('[scrumple background] auto-lock alarm', err);
+      }
+    })();
+  });
 }
 
 function normalizeNetworkConfigs(raw, fallbackNetwork, legacy) {
@@ -339,9 +638,34 @@ async function getState() {
   };
 }
 
+function maskRpcCookie(value) {
+  return typeof value === 'string' && value.length > 0 ? RPC_COOKIE_MASK : '';
+}
+
 function sanitizeStateForUi(state) {
-  const { encryptedVault, ...rest } = state;
-  return rest;
+  const networkConfigs = {};
+  for (const net of VALID_NETWORKS) {
+    const cfg = state.networkConfigs?.[net] || defaultNetworkConfig(net);
+    networkConfigs[net] = {
+      rpcUrl: cfg.rpcUrl || '',
+      rpcCookie: maskRpcCookie(cfg.rpcCookie),
+      vaultAddress: cfg.vaultAddress || '',
+      vaultDescriptor: cfg.vaultDescriptor || null,
+    };
+  }
+  return {
+    network: state.network,
+    address: state.address || '',
+    publicKeyHex: state.publicKeyHex || '',
+    addrHashHex: state.addrHashHex || '',
+    vaultAddress: state.vaultAddress || '',
+    vaultDescriptor: state.vaultDescriptor || null,
+    rpcUrl: state.rpcUrl || '',
+    rpcCookie: maskRpcCookie(state.rpcCookie),
+    networkConfigs,
+    autoLockMinutes: state.autoLockMinutes ?? 15,
+    connectedOrigins: Array.isArray(state.connectedOrigins) ? [...state.connectedOrigins] : [],
+  };
 }
 
 async function deriveByoeEntropyHex(byoeMode, byoeInput) {
@@ -349,23 +673,44 @@ async function deriveByoeEntropyHex(byoeMode, byoeInput) {
   const raw = String(byoeInput ?? '').trim();
   let normalized = '';
   if (mode === 0) {
-    normalized = raw.replace(/[^1-6]/g, '');
+    normalized = raw.replace(/\s+/g, '');
+    if (!/^[1-6]+$/.test(normalized)) {
+      throw new Error('Dice entropy may only contain digits 1–6');
+    }
     if (normalized.length < 50) {
       throw new Error('Dice entropy requires at least 50 rolls (digits 1–6)');
     }
+    if (new Set(normalized).size < 3) {
+      throw new Error('Dice entropy is too repetitive — use at least 3 distinct faces');
+    }
   } else if (mode === 1) {
-    normalized = raw.toUpperCase().replace(/[^HT]/g, '');
+    normalized = raw.replace(/\s+/g, '').toUpperCase();
+    if (!/^[HT]+$/.test(normalized)) {
+      throw new Error('Coin entropy may only contain H and T');
+    }
     if (normalized.length < 128) {
       throw new Error('Coin flip entropy requires at least 128 flips (H/T)');
+    }
+    const heads = (normalized.match(/H/g) || []).length;
+    const tails = normalized.length - heads;
+    if (heads < 16 || tails < 16) {
+      throw new Error('Coin entropy is too biased — use a balanced mix of H and T');
     }
   } else if (mode === 2) {
     normalized = raw.replace(/\s+/g, '').toLowerCase();
     if (!/^[0-9a-f]+$/.test(normalized) || normalized.length < 64) {
       throw new Error('Hex entropy requires at least 64 hex characters (0–9, a–f)');
     }
+    if (new Set(normalized).size < 8) {
+      throw new Error('Hex entropy is too repetitive — use at least 8 distinct hex characters');
+    }
   } else if (mode === 3) {
-    if (raw.length < 32) {
-      throw new Error('Custom entropy text requires at least 32 characters');
+    if (raw.length < 48) {
+      throw new Error('Custom entropy text requires at least 48 characters');
+    }
+    const nonSpace = raw.replace(/\s+/g, '');
+    if (new Set(nonSpace).size < 12) {
+      throw new Error('Custom entropy text is too repetitive — use at least 12 distinct characters');
     }
     normalized = raw;
   } else {
@@ -408,6 +753,41 @@ async function fetchWithTimeout(url, timeoutMs) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+const APPROVAL_TTL_MS = 5 * 60_000;
+
+async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return bytesToHex(new Uint8Array(digest));
+}
+
+async function resolveSenderOrigin(sender) {
+  const explicitOrigin = typeof sender?.origin === 'string' ? sender.origin : '';
+  if (explicitOrigin && explicitOrigin !== 'null') {
+    return { key: explicitOrigin, display: explicitOrigin };
+  }
+  const rawUrl = typeof sender?.url === 'string' ? sender.url : '';
+  if (!rawUrl) return { key: '', display: 'unknown origin' };
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.origin && parsed.origin !== 'null') {
+      return { key: parsed.origin, display: parsed.origin };
+    }
+  } catch {
+    // fall back to opaque URL-derived identity
+  }
+  let hash = '';
+  try {
+    hash = await sha256Hex(rawUrl);
+  } catch {
+    hash = rawUrl.slice(0, 64);
+  }
+  const shortUrl = rawUrl.length > 120 ? `${rawUrl.slice(0, 111)}…` : rawUrl;
+  return {
+    key: `opaque:${hash}`,
+    display: `opaque origin (${shortUrl})`,
+  };
 }
 
 function assertSenderIsExtensionPage(sender) {
@@ -524,9 +904,7 @@ async function broadcastEvent(event, payload) {
 }
 
 async function buildAndStoreVault({ mnemonic, passphrase, network }) {
-  if (!passphrase || passphrase.length < 4) {
-    throw new Error('Passphrase must be at least 4 characters');
-  }
+  assertPassphraseStrength(passphrase, 'Passphrase');
   const { masterSeedHex } = await mnemonicToSeed(mnemonic);
   const kp = await deriveHdKey(masterSeedHex, 0);
 
@@ -534,6 +912,7 @@ async function buildAndStoreVault({ mnemonic, passphrase, network }) {
   const plainJson = JSON.stringify({
     mnemonic: mnemonic.trim(),
     secretKeyHex: kp.secretKeyHex,
+    masterSeedHex,
   });
   const encryptedVault = await encryptWalletEnvelope(plainJson, passphrase);
 
@@ -567,7 +946,7 @@ async function buildAndStoreVault({ mnemonic, passphrase, network }) {
   return next;
 }
 
-async function handleInpageRpc({ origin, method, params }) {
+async function handleInpageRpc({ origin, originDisplay, method, params }) {
   const state = await getState();
 
   if (method === 'scruple_getNetwork') {
@@ -581,7 +960,8 @@ async function handleInpageRpc({ origin, method, params }) {
     const isRemembered = Boolean(origin && state.connectedOrigins.includes(origin));
     if (!isRemembered) {
       const decision = await promptUserApproval({
-        origin: origin || 'unknown',
+        kind: 'CONNECT',
+        origin: originDisplay || origin || 'unknown',
         method,
         address: state.address,
         network: state.network,
@@ -608,7 +988,8 @@ async function handleInpageRpc({ origin, method, params }) {
     const isRemembered = Boolean(origin && state.connectedOrigins.includes(origin));
     if (!isRemembered) {
       const decision = await promptUserApproval({
-        origin: origin || 'unknown',
+        kind: 'PUBLIC_KEY',
+        origin: originDisplay || origin || 'unknown',
         method,
         address: state.address,
         network: state.network,
@@ -633,7 +1014,8 @@ async function handleInpageRpc({ origin, method, params }) {
     const msgStr =
       typeof params?.message === 'string' ? params.message : JSON.stringify(params?.message ?? '');
     const decision = await promptUserApproval({
-      origin: origin || 'unknown',
+      kind: 'SIGN_MESSAGE',
+      origin: originDisplay || origin || 'unknown',
       method,
       address: state.address,
       network: state.network,
@@ -645,12 +1027,14 @@ async function handleInpageRpc({ origin, method, params }) {
     if (!unlockedSecretKey) {
       throw new Error('Wallet was locked while waiting for approval.');
     }
-    const msgBytes = new TextEncoder().encode(msgStr);
-    const sigHex = await sqisignSign(bytesToHex(unlockedSecretKey), bytesToHex(msgBytes));
+    const { digestHex } = await messageSigningDigest(msgStr);
+    const sigHex = await sqisignSign(bytesToHex(unlockedSecretKey), digestHex);
     return {
       address: state.address,
       publicKey: state.publicKeyHex,
       signature: sigHex,
+      scheme: SIGN_MESSAGE_SCHEME,
+      messageDigest: digestHex,
     };
   }
 
@@ -658,7 +1042,8 @@ async function handleInpageRpc({ origin, method, params }) {
     const isRemembered = Boolean(origin && state.connectedOrigins.includes(origin));
     if (!isRemembered) {
       const decision = await promptUserApproval({
-        origin: origin || 'unknown',
+        kind: 'NODE_INFO',
+        origin: originDisplay || origin || 'unknown',
         method,
         address: state.address,
         network: state.network,
@@ -690,20 +1075,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       await ensureCrypto();
       await hydrateUnlockedSession();
       await checkAutoLock();
+      await hydratePendingSpent();
 
       if (msg?.type === 'scruple_rpc') {
-        let senderOrigin = '';
-        if (sender?.origin) {
-          senderOrigin = sender.origin;
-        } else if (sender?.url) {
-          try {
-            senderOrigin = new URL(sender.url).origin;
-          } catch {
-            senderOrigin = '';
-          }
-        }
+        const originInfo = await resolveSenderOrigin(sender);
         const result = await handleInpageRpc({
-          origin: senderOrigin,
+          origin: originInfo.key,
+          originDisplay: originInfo.display,
           method: msg.method,
           params: msg.params,
         });
@@ -717,6 +1095,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg?.type === 'approve_getRequest') {
         const entry = pendingApprovals.get(msg.reqId);
         if (!entry) throw new Error('Approval request not found or expired');
+        if (Date.now() - entry.createdAt > APPROVAL_TTL_MS) {
+          pendingApprovals.delete(msg.reqId);
+          entry.reject(new Error('Approval request expired'));
+          throw new Error('Approval request expired');
+        }
         sendResponse({ ok: true, request: entry.meta });
         return;
       }
@@ -725,7 +1108,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const entry = pendingApprovals.get(msg.reqId);
         if (entry) {
           pendingApprovals.delete(msg.reqId);
-          entry.resolve({ approved: Boolean(msg.approved), remember: Boolean(msg.remember) });
+          if (Date.now() - entry.createdAt > APPROVAL_TTL_MS) {
+            entry.reject(new Error('Approval request expired'));
+          } else {
+            entry.resolve({ approved: Boolean(msg.approved), remember: Boolean(msg.remember) });
+          }
         }
         sendResponse({ ok: true });
         return;
@@ -737,19 +1124,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!unlockedSecretKey) throw new Error('Wallet is locked. Unlock it first.');
         const message = typeof msg.message === 'string' ? msg.message : '';
         if (!message) throw new Error('Enter a message to sign');
-        const sigHex = await sqisignSign(
-          bytesToHex(unlockedSecretKey),
-          bytesToHex(new TextEncoder().encode(message)),
-        );
+        const { digestHex } = await messageSigningDigest(message);
+        const sigHex = await sqisignSign(bytesToHex(unlockedSecretKey), digestHex);
         touchActivity();
         sendResponse({
           ok: true,
           proof: {
-            scheme: 'sqisign-r3-l1',
+            scheme: SIGN_MESSAGE_SCHEME,
             address: state.address,
             network: state.network,
             publicKey: state.publicKeyHex,
             message,
+            messageDigest: digestHex,
             signature: sigHex,
           },
         });
@@ -789,9 +1175,30 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             break;
           }
         }
+        const scheme = typeof p.scheme === 'string' && p.scheme ? p.scheme : LEGACY_SIGN_MESSAGE_SCHEME;
+        result.scheme = scheme;
+        let verifyMessageHex;
+        if (scheme === SIGN_MESSAGE_SCHEME) {
+          const { digestHex } = await messageSigningDigest(p.message);
+          if (
+            typeof p.messageDigest === 'string' &&
+            p.messageDigest.toLowerCase() !== digestHex
+          ) {
+            result.reason = 'messageDigest does not match message bytes';
+            sendResponse(result);
+            return;
+          }
+          verifyMessageHex = digestHex;
+        } else if (scheme === LEGACY_SIGN_MESSAGE_SCHEME) {
+          verifyMessageHex = bytesToHex(new TextEncoder().encode(p.message));
+        } else {
+          result.reason = `Unsupported proof scheme: ${scheme}`;
+          sendResponse(result);
+          return;
+        }
         result.signatureValid = await sqisignVerify(
           p.publicKey,
-          bytesToHex(new TextEncoder().encode(p.message)),
+          verifyMessageHex,
           p.signature,
         );
         result.valid = result.addressMatches && result.signatureValid;
@@ -908,6 +1315,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         const sendMax = Boolean(msg.sendMax);
         const provider = getProvider(state);
+        const policy = await getChainPolicy(provider);
         const utxos = (await provider.getUtxos([state.addrHashHex])).filter(
           (u) =>
             u.mature &&
@@ -925,82 +1333,120 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         let changeGrains = 0n;
         if (sendMax) {
           selected = utxos;
-          const totalAvailable = selected.reduce((acc, u) => acc + u.amount, 0n);
-          const feeRate = MIN_RELAY_FEE_PER_BYTE;
-          let estFee = BigInt(estimateSingleSigTxBytes(selected, [{ amount: totalAvailable }])) * feeRate;
-          sendAmount = totalAvailable - estFee;
-          if (sendAmount > 0n) {
-            estFee = BigInt(estimateSingleSigTxBytes(selected, [{ amount: sendAmount }])) * feeRate;
-            sendAmount = totalAvailable - estFee;
+          if (selected.length > MAX_TX_IO) {
+            sendResponse({ ok: false, error: `Too many UTXOs (max ${MAX_TX_IO})` });
+            return;
           }
+          const totalAvailable = selected.reduce((acc, u) => acc + u.amount, 0n);
+          let amount = totalAvailable;
+          let estFee = 0n;
+          for (let i = 0; i < 8; i++) {
+            const estBytes = estimateSingleSigTxBytes(selected, [{ amount }]);
+            if (estBytes > MAX_TX_SIZE) {
+              sendResponse({ ok: false, error: `Transaction exceeds MAX_TX_SIZE (${MAX_TX_SIZE} bytes)` });
+              return;
+            }
+            const fee = BigInt(estBytes) * policy.feeRatePerByte;
+            const nextAmount = totalAvailable - fee;
+            estFee = fee;
+            if (nextAmount === amount) break;
+            amount = nextAmount;
+            if (amount <= 0n) break;
+          }
+          const finalBytes = estimateSingleSigTxBytes(selected, [
+            { amount: amount > 0n ? amount : 0n },
+          ]);
+          if (finalBytes > MAX_TX_SIZE) {
+            sendResponse({ ok: false, error: `Transaction exceeds MAX_TX_SIZE (${MAX_TX_SIZE} bytes)` });
+            return;
+          }
+          estFee = BigInt(finalBytes) * policy.feeRatePerByte;
+          sendAmount = totalAvailable - estFee;
           feeGrains = estFee;
-          if (sendAmount < DUST_FLOOR_GRAINS) {
+          if (sendAmount < policy.dustFloor) {
             sendResponse({
               ok: false,
-              error: `Insufficient funds after fee (need at least ${formatXsl(DUST_FLOOR_GRAINS)} XSL)`,
+              error: `Insufficient funds after fee (need at least ${formatXsl(policy.dustFloor)} XSL)`,
             });
             return;
           }
         } else {
           const targetAmount = parseXslInput(msg.amountXsl);
-          const sel = selectCoins({ utxos, recipients: [{ amount: targetAmount }] });
+          const sel = selectCoins({
+            utxos,
+            recipients: [{ amount: targetAmount }],
+            feeRatePerByte: policy.feeRatePerByte,
+            dustFloor: policy.dustFloor,
+          });
           selected = sel.selected;
+          if (selected.length > MAX_TX_IO) {
+            sendResponse({ ok: false, error: `Too many UTXOs (max ${MAX_TX_IO})` });
+            return;
+          }
           sendAmount = targetAmount;
           feeGrains = sel.feeGrains;
           changeGrains = sel.changeGrains;
         }
-        const decision = await promptUserApproval({
-          kind: 'SEND',
-          origin: 'Scrumple Wallet',
-          network: state.network,
-          to: toAddr,
-          amountXsl: formatXsl(sendAmount),
-          feeXsl: formatXsl(feeGrains),
-          totalXsl: formatXsl(sendAmount + feeGrains),
-          sendMax,
-        });
-        if (!decision?.approved) {
-          sendResponse({ ok: false, error: 'Transaction cancelled' });
+
+        const selectedKeys = selected.map((u) => outpointKey(u.outpoint));
+        await addPendingSpent(state.network, selectedKeys);
+        let broadcasted = false;
+        try {
+          const decision = await promptUserApproval({
+            kind: 'SEND',
+            origin: 'Scrumple Wallet',
+            network: state.network,
+            to: toAddr,
+            amountXsl: formatXsl(sendAmount),
+            feeXsl: formatXsl(feeGrains),
+            totalXsl: formatXsl(sendAmount + feeGrains),
+            sendMax,
+          });
+          if (!decision?.approved) {
+            sendResponse({ ok: false, error: 'Transaction cancelled' });
+            return;
+          }
+          if (!unlockedSecretKey) {
+            sendResponse({ ok: false, error: 'Wallet was locked while waiting for approval' });
+            return;
+          }
+          touchActivity();
+          const outputs = [{ addrVersion: dest.version, addrHashHex: dest.addrHashHex, amount: sendAmount }];
+          if (!sendMax && changeGrains > 0n) {
+            outputs.push({ addrVersion: 1, addrHashHex: state.addrHashHex, amount: changeGrains });
+          }
+          const secretKeyHex = bytesToHex(unlockedSecretKey);
+          const signed = await buildAndSignTx(
+            selected.map((u) => ({
+              outpoint: u.outpoint,
+              txidHex: u.txid,
+              amount: u.amount,
+              addrVersion: u.addrVersion,
+              addrHashHex: u.addrHashHex,
+              isCoinbase: Boolean(u.isCoinbase),
+              pubkeyHex: state.publicKeyHex,
+              secretKeyHex,
+            })),
+            outputs,
+          );
+          const res = await provider.broadcastTransaction(signed.txHex, {
+            fastFluff: msg.fastFluff !== false,
+          });
+          broadcasted = true;
+          sendResponse({
+            ok: true,
+            txid: (typeof res === 'string' ? res : res?.txid) || signed.txid,
+            fee: res?.fee ?? Number(signed.feeGrains),
+            bytes: res?.bytes ?? signed.sizeBytes,
+            amountXsl: formatXsl(sendAmount),
+            feeXsl: formatXsl(signed.feeGrains),
+          });
           return;
+        } finally {
+          if (!broadcasted) {
+            await removePendingSpent(state.network, selectedKeys);
+          }
         }
-        if (!unlockedSecretKey) {
-          sendResponse({ ok: false, error: 'Wallet was locked while waiting for approval' });
-          return;
-        }
-        touchActivity();
-        const outputs = [{ addrVersion: dest.version, addrHashHex: dest.addrHashHex, amount: sendAmount }];
-        if (!sendMax && changeGrains > 0n) {
-          outputs.push({ addrVersion: 1, addrHashHex: state.addrHashHex, amount: changeGrains });
-        }
-        const secretKeyHex = bytesToHex(unlockedSecretKey);
-        const signed = await buildAndSignTx(
-          selected.map((u) => ({
-            outpoint: u.outpoint,
-            txidHex: u.txid,
-            amount: u.amount,
-            addrVersion: u.addrVersion,
-            addrHashHex: u.addrHashHex,
-            isCoinbase: Boolean(u.isCoinbase),
-            pubkeyHex: state.publicKeyHex,
-            secretKeyHex,
-          })),
-          outputs,
-        );
-        const res = await provider.broadcastTransaction(signed.txHex, {
-          fastFluff: msg.fastFluff !== false,
-        });
-        for (const inp of selected) {
-          pendingSpent.add(outpointKey(inp.outpoint));
-        }
-        sendResponse({
-          ok: true,
-          txid: (typeof res === 'string' ? res : res?.txid) || signed.txid,
-          fee: res?.fee ?? Number(signed.feeGrains),
-          bytes: res?.bytes ?? signed.sizeBytes,
-          amountXsl: formatXsl(sendAmount),
-          feeXsl: formatXsl(signed.feeGrains),
-        });
-        return;
       }
 
       if (msg?.type === 'popup_getState') {
@@ -1066,9 +1512,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg?.type === 'popup_importWalletJson') {
         const state = await getState();
         const network = VALID_NETWORKS.includes(msg.network) ? msg.network : state.network;
-        if (!msg.newPassphrase || msg.newPassphrase.length < 4) {
-          throw new Error('New vault passphrase must be at least 4 characters');
-        }
+        assertPassphraseStrength(msg.newPassphrase, 'New vault passphrase');
         let envelope;
         try {
           envelope = JSON.parse(msg.walletJsonText || '');
@@ -1097,8 +1541,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!/^[0-9a-fA-F]+$/.test(key0.pubkey_hex) || key0.pubkey_hex.length !== SQISIGN_PK_LEN * 2) {
           throw new Error('wallet.json pubkey_hex must be 83 bytes (166 hex chars)');
         }
-        if (!/^[0-9a-fA-F]+$/.test(key0.secret_key_hex) || key0.secret_key_hex.length < 32) {
-          throw new Error('wallet.json secret_key_hex is invalid');
+        if (
+          !/^[0-9a-fA-F]+$/.test(key0.secret_key_hex) ||
+          key0.secret_key_hex.length !== SQISIGN_SK_LEN * 2
+        ) {
+          throw new Error(`wallet.json secret_key_hex must be ${SQISIGN_SK_LEN} bytes (${SQISIGN_SK_LEN * 2} hex chars)`);
         }
 
         const derivedHashHex = await addressHashFromPubkey(key0.pubkey_hex);
@@ -1108,18 +1555,40 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const addrHashHex = derivedHashHex;
 
         let mnemonic = '';
-        let masterSeedHex = walletObj.master_seed_hex || null;
-        if (walletObj.mnemonic_entropy_hex && walletObj.mnemonic_entropy_hex.length === 64) {
+        let computedMasterSeedHex = null;
+        if (walletObj.mnemonic_entropy_hex !== undefined && walletObj.mnemonic_entropy_hex !== null) {
+          if (
+            typeof walletObj.mnemonic_entropy_hex !== 'string' ||
+            !/^[0-9a-fA-F]{64}$/.test(walletObj.mnemonic_entropy_hex)
+          ) {
+            throw new Error('wallet.json mnemonic_entropy_hex must be 32 bytes (64 hex chars)');
+          }
           mnemonic = await entropyToMnemonic(walletObj.mnemonic_entropy_hex);
-          if (!masterSeedHex) {
-            masterSeedHex = (await mnemonicToSeed(mnemonic)).masterSeedHex;
+          computedMasterSeedHex = (await mnemonicToSeed(mnemonic)).masterSeedHex;
+        }
+        let providedMasterSeedHex = null;
+        if (walletObj.master_seed_hex !== undefined && walletObj.master_seed_hex !== null) {
+          if (
+            typeof walletObj.master_seed_hex !== 'string' ||
+            !/^[0-9a-fA-F]{128}$/.test(walletObj.master_seed_hex)
+          ) {
+            throw new Error('wallet.json master_seed_hex must be 64 bytes (128 hex chars)');
+          }
+          providedMasterSeedHex = walletObj.master_seed_hex.toLowerCase();
+          if (
+            computedMasterSeedHex &&
+            computedMasterSeedHex.toLowerCase() !== providedMasterSeedHex
+          ) {
+            throw new Error('wallet.json master_seed_hex does not match its mnemonic');
           }
         }
+        const masterSeedHex = computedMasterSeedHex || providedMasterSeedHex || null;
 
         const address = await formatAddressBech32m(network, 1, addrHashHex);
         const plainJson = JSON.stringify({
           mnemonic,
-          secretKeyHex: key0.secret_key_hex,
+          secretKeyHex: key0.secret_key_hex.toLowerCase(),
+          masterSeedHex: masterSeedHex || '',
         });
         const encryptedVault = await encryptWalletEnvelope(plainJson, msg.newPassphrase);
 
@@ -1160,15 +1629,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const state = await getState();
         if (!state.encryptedVault) throw new Error('No vault found');
         const pass = String(msg.passphrase || '');
-        if (pass.length < 4) throw new Error('Enter your vault passphrase (at least 4 characters)');
+        if (!pass) throw new Error('Enter your vault passphrase');
         const plainVaultStr = await decryptWalletEnvelope(state.encryptedVault, pass);
         const payload = JSON.parse(plainVaultStr);
         let entropyHex;
-        let masterSeedHex;
+        let masterSeedHex =
+          typeof payload.masterSeedHex === 'string' &&
+          /^[0-9a-fA-F]{128}$/.test(payload.masterSeedHex)
+            ? payload.masterSeedHex.toLowerCase()
+            : undefined;
         if (payload.mnemonic) {
           const seed = await mnemonicToSeed(payload.mnemonic);
           entropyHex = seed.entropyHex;
           masterSeedHex = seed.masterSeedHex;
+        }
+        if (
+          typeof payload.secretKeyHex !== 'string' ||
+          !/^[0-9a-fA-F]+$/.test(payload.secretKeyHex) ||
+          payload.secretKeyHex.length !== SQISIGN_SK_LEN * 2
+        ) {
+          throw new Error('Stored vault has an invalid secret key');
         }
         const exportObj = {
           ...(masterSeedHex ? { master_seed_hex: masterSeedHex } : {}),
@@ -1202,10 +1682,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!state.encryptedVault) throw new Error('No vault found');
         const plainJson = await decryptWalletEnvelope(state.encryptedVault, msg.passphrase || '');
         const payload = JSON.parse(plainJson);
+        if (
+          typeof payload.secretKeyHex !== 'string' ||
+          !/^[0-9a-fA-F]+$/.test(payload.secretKeyHex) ||
+          payload.secretKeyHex.length !== SQISIGN_SK_LEN * 2
+        ) {
+          throw new Error('Vault secret key is invalid or corrupt');
+        }
         unlockedSecretKey = hexToBytes(payload.secretKeyHex);
-        unlockedMasterSeedHex = payload.mnemonic
-          ? (await mnemonicToSeed(payload.mnemonic)).masterSeedHex
-          : null;
+        if (
+          typeof payload.masterSeedHex === 'string' &&
+          /^[0-9a-fA-F]{128}$/.test(payload.masterSeedHex)
+        ) {
+          unlockedMasterSeedHex = payload.masterSeedHex.toLowerCase();
+        } else if (payload.mnemonic) {
+          unlockedMasterSeedHex = (await mnemonicToSeed(payload.mnemonic)).masterSeedHex;
+        } else {
+          unlockedMasterSeedHex = null;
+        }
         lastActivityAt = Date.now();
         ecashWalletCache.clear();
         await persistUnlockedSession();
@@ -1220,7 +1714,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       if (msg?.type === 'popup_setAutoLock') {
-        const mins = Math.max(0, Number(msg.autoLockMinutes ?? 15));
+        const rawMins = Number(msg.autoLockMinutes ?? 15);
+        if (!Number.isFinite(rawMins) || rawMins < 0) {
+          throw new Error('Invalid auto-lock timer');
+        }
+        const mins = Math.min(Math.floor(rawMins), 7 * 24 * 60);
         await chrome.storage.local.set({ autoLockMinutes: mins });
         touchActivity();
         sendResponse({ ok: true, autoLockMinutes: mins });
@@ -1331,35 +1829,41 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!unlockedSecretKey || !unlockedMasterSeedHex) {
           throw new Error('Wallet is locked. Unlock it first.');
         }
-        const fedId = String(msg.federationId || '').trim().toLowerCase();
-        if (!fedId) throw new Error('Missing federationId');
+        const fedId = normalizeFederationId(msg.federationId);
         const net = state.network;
-        const storagePass = await blake3DomainHash('scrumple-ecash-storage-v1', unlockedMasterSeedHex);
-        const storage = new EncryptedStorageAdapter(
-          new ChromeStorageAdapter(chrome.storage.local, `scrumple-ecash-${net}-`),
-          storagePass,
-        );
-        const raw = await storage.get('wallet');
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (parsed.federations && typeof parsed.federations === 'object') {
-            delete parsed.federations[fedId];
+        const wallet = await getEcashWalletForNetwork(net);
+        await wallet.mutex.run(async () => {
+          const storage = await createEcashStorage(net, unlockedMasterSeedHex, 2);
+          const raw = await storage.get('wallet');
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed.federations && typeof parsed.federations === 'object') {
+              delete parsed.federations[fedId];
+            }
+            if (parsed.noteCounters && typeof parsed.noteCounters === 'object') {
+              for (const key of Object.keys(parsed.noteCounters)) {
+                if (key.toLowerCase().startsWith(`${fedId}:`)) delete parsed.noteCounters[key];
+              }
+            }
+            if (parsed.mintClaimCounters && typeof parsed.mintClaimCounters === 'object') {
+              if (parsed.mintClaimCounters[fedId] !== undefined) delete parsed.mintClaimCounters[fedId];
+            }
+            if (Array.isArray(parsed.notes)) {
+              parsed.notes = parsed.notes.filter((n) => String(n.federationId || '').toLowerCase() !== fedId);
+            }
+            if (Array.isArray(parsed.pendingMintQuotes)) {
+              parsed.pendingMintQuotes = parsed.pendingMintQuotes.filter(
+                (q) => String(q.federationId || '').toLowerCase() !== fedId,
+              );
+            }
+            if (Array.isArray(parsed.pendingMelts)) {
+              parsed.pendingMelts = parsed.pendingMelts.filter(
+                (m) => String(m.federationId || '').toLowerCase() !== fedId,
+              );
+            }
+            await storage.set('wallet', JSON.stringify(parsed));
           }
-          if (Array.isArray(parsed.notes)) {
-            parsed.notes = parsed.notes.filter((n) => String(n.federationId || '').toLowerCase() !== fedId);
-          }
-          if (Array.isArray(parsed.pendingMintQuotes)) {
-            parsed.pendingMintQuotes = parsed.pendingMintQuotes.filter(
-              (q) => String(q.federationId || '').toLowerCase() !== fedId,
-            );
-          }
-          if (Array.isArray(parsed.pendingMelts)) {
-            parsed.pendingMelts = parsed.pendingMelts.filter(
-              (m) => String(m.federationId || '').toLowerCase() !== fedId,
-            );
-          }
-          await storage.set('wallet', JSON.stringify(parsed));
-        }
+        });
         ecashWalletCache.delete(net);
         await recordEcashActivity(net, {
           kind: 'remove',
@@ -1374,9 +1878,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       if (msg?.type === 'popup_ecashSyncMint') {
         const state = await getState();
+        const fedId = normalizeFederationId(msg.federationId);
         const wallet = await getEcashWalletForNetwork(state.network);
-        await wallet.syncFederation(msg.federationId);
-        await wallet.recoverPending(msg.federationId);
+        await wallet.syncFederation(fedId);
+        await wallet.recoverPending(fedId);
         touchActivity();
         sendResponse({ ok: true });
         return;
@@ -1384,13 +1889,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       if (msg?.type === 'popup_ecashRestoreMint') {
         const state = await getState();
+        const fedId = normalizeFederationId(msg.federationId);
         const wallet = await getEcashWalletForNetwork(state.network);
-        const rec = await wallet.restoreFromSeed(msg.federationId);
+        const rec = await wallet.restoreFromSeed(fedId);
         await recordEcashActivity(state.network, {
           kind: 'restore',
           label: 'Restored eCash from phrase',
           amountXsl: formatXsl(rec.recoveredGrains),
-          federationId: msg.federationId,
+          federationId: fedId,
           status: 'confirmed',
         });
         touchActivity();
@@ -1406,23 +1912,30 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const state = await getState();
         const wallet = await getEcashWalletForNetwork(state.network);
         const clean = stripEcashUriPrefix(msg.tokenStr);
+        if (clean.length === 0 || clean.length > MAX_ECASH_TOKEN_LENGTH) {
+          throw new Error('eCash payment code is empty or too large');
+        }
         if (!clean.startsWith('scashA')) {
           throw new Error('eCash payment code must start with scashA...');
         }
         const decoded = await wallet.inspectToken(clean);
+        const fedId = normalizeFederationId(decoded.federationId);
+        const gatewayUrl = normalizeMintUrl(decoded.gatewayUrl);
         const total = decoded.notes.reduce((a, n) => a + BigInt(n.amount), 0n);
-        let mintHost = decoded.gatewayUrl || '';
+        let mintHost = gatewayUrl;
         try {
-          mintHost = new URL(decoded.gatewayUrl).host;
+          mintHost = new URL(gatewayUrl).host;
         } catch {
           // leave as-is
         }
-        const joined = wallet.listFederations().some((f) => f.federation_id === decoded.federationId);
+        const joined = wallet
+          .listFederations()
+          .some((f) => f.federation_id.toLowerCase() === fedId);
         sendResponse({
           ok: true,
           token: {
-            federationId: decoded.federationId,
-            gatewayUrl: decoded.gatewayUrl,
+            federationId: fedId,
+            gatewayUrl,
             mintHost,
             memo: decoded.memo || '',
             amountGrains: total.toString(),
@@ -1437,18 +1950,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg?.type === 'popup_ecashSend') {
         const state = await getState();
         const wallet = await getEcashWalletForNetwork(state.network);
+        const fedId = normalizeFederationId(msg.federationId);
         const amountGrains = parseXslInput(msg.amountXsl);
-        const res = await wallet.send(msg.federationId, amountGrains, {
-          memo: (msg.memo || '').trim() || undefined,
+        const memo = typeof msg.memo === 'string' ? msg.memo.trim() : '';
+        if (memo.length > MAX_ECASH_MEMO_LENGTH) {
+          throw new Error(`Memo must be at most ${MAX_ECASH_MEMO_LENGTH} characters`);
+        }
+        const res = await wallet.send(fedId, amountGrains, {
+          memo: memo || undefined,
         });
         await recordEcashActivity(state.network, {
           kind: 'send',
-          label: msg.memo ? `Sent eCash · ${msg.memo}` : 'Sent eCash',
-          memo: (msg.memo || '').trim() || undefined,
+          label: memo ? `Sent eCash · ${memo}` : 'Sent eCash',
+          memo: memo || undefined,
           amountXsl: formatXsl(amountGrains),
           feeXsl: formatXsl(BigInt(res.feeGrains ?? 0n)),
           direction: 'out',
-          federationId: msg.federationId,
+          federationId: fedId,
           status: 'confirmed',
         });
         touchActivity();
@@ -1465,18 +1983,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const state = await getState();
         const wallet = await getEcashWalletForNetwork(state.network);
         const clean = stripEcashUriPrefix(msg.tokenStr);
+        if (clean.length === 0 || clean.length > MAX_ECASH_TOKEN_LENGTH) {
+          throw new Error('eCash payment code is empty or too large');
+        }
         if (!clean.startsWith('scashA')) {
           throw new Error('eCash payment code must start with scashA...');
         }
-        let inspectedMemo = '';
-        try {
-          const decoded = await wallet.inspectToken(clean);
-          inspectedMemo = decoded.memo || '';
-        } catch {
-          // ignore
+        const decoded = await wallet.inspectToken(clean);
+        const fedId = normalizeFederationId(decoded.federationId);
+        const inspectedMemo = decoded.memo || '';
+        const alreadyJoined = wallet
+          .listFederations()
+          .some((f) => f.federation_id.toLowerCase() === fedId);
+        if (!alreadyJoined && msg.autoJoin) {
+          normalizeMintUrl(decoded.gatewayUrl, { forToken: true });
         }
         const res = await wallet.receive(clean, {
-          autoJoinFederation: Boolean(msg.autoJoin),
+          autoJoinFederation: Boolean(msg.autoJoin && !alreadyJoined),
         });
         const credited = BigInt(res.creditedGrains ?? res.receivedGrains ?? 0n);
         await recordEcashActivity(state.network, {
@@ -1502,15 +2025,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg?.type === 'popup_ecashRequestDeposit') {
         const state = await getState();
         const wallet = await getEcashWalletForNetwork(state.network);
+        const fedId = normalizeFederationId(msg.federationId);
         const amountGrains = parseXslInput(msg.amountXsl);
-        const quote = await wallet.requestMintQuote(msg.federationId, amountGrains);
+        const quote = await wallet.requestMintQuote(fedId, amountGrains);
         await recordEcashActivity(state.network, {
           kind: 'deposit',
           label: 'Deposit L1 → eCash',
           amountXsl: formatXsl(amountGrains),
           direction: 'in',
           quoteId: quote.quote_id,
-          federationId: msg.federationId,
+          federationId: fedId,
           status: quote.state || 'UNPAID',
         });
         touchActivity();
@@ -1532,7 +2056,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg?.type === 'popup_ecashCheckDeposit') {
         const state = await getState();
         const wallet = await getEcashWalletForNetwork(state.network);
-        const quote = await wallet.pollMintQuote(msg.federationId, msg.quoteId);
+        const fedId = normalizeFederationId(msg.federationId);
+        const quoteId = String(msg.quoteId || '').trim();
+        if (!quoteId) throw new Error('Missing quoteId');
+        const quote = await wallet.pollMintQuote(fedId, quoteId);
         touchActivity();
         sendResponse({
           ok: true,
@@ -1552,15 +2079,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg?.type === 'popup_ecashClaimDeposit') {
         const state = await getState();
         const wallet = await getEcashWalletForNetwork(state.network);
-        const notes = await wallet.claimMintQuote(msg.federationId, msg.quoteId);
+        const fedId = normalizeFederationId(msg.federationId);
+        const quoteId = String(msg.quoteId || '').trim();
+        if (!quoteId) throw new Error('Missing quoteId');
+        const notes = await wallet.claimMintQuote(fedId, quoteId);
         const total = notes.reduce((a, n) => a + BigInt(n.amount), 0n);
         await recordEcashActivity(state.network, {
           kind: 'deposit',
           label: 'Added deposit to eCash',
           amountXsl: formatXsl(total),
           direction: 'in',
-          quoteId: msg.quoteId,
-          federationId: msg.federationId,
+          quoteId,
+          federationId: fedId,
           status: 'confirmed',
         });
         touchActivity();
@@ -1575,19 +2105,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg?.type === 'popup_ecashWithdraw') {
         const state = await getState();
         const wallet = await getEcashWalletForNetwork(state.network);
+        const fedId = normalizeFederationId(msg.federationId);
         const dest = await parseAddress(String(msg.toAddress || '').trim(), state.network);
         const normalizedTo = await formatAddressBech32m(state.network, dest.version, dest.addrHashHex);
         const amountGrains = parseXslInput(msg.amountXsl);
         const speed = msg.speed === 'immediate' ? 'immediate' : 'batched';
-        const quote = await wallet.requestMeltQuote(msg.federationId, normalizedTo, amountGrains, speed);
-        const meltResp = await wallet.melt(msg.federationId, quote);
+        const quote = await wallet.requestMeltQuote(fedId, normalizedTo, amountGrains, speed);
+        const meltResp = await wallet.melt(fedId, quote);
         await recordEcashActivity(state.network, {
           kind: 'withdraw',
           label: 'Withdraw eCash → L1',
           amountXsl: formatXsl(amountGrains),
           direction: 'out',
           quoteId: quote.quote_id,
-          federationId: msg.federationId,
+          federationId: fedId,
           status: meltResp.state || 'PENDING',
         });
         touchActivity();
@@ -1604,7 +2135,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg?.type === 'popup_ecashCheckWithdraw') {
         const state = await getState();
         const wallet = await getEcashWalletForNetwork(state.network);
-        const quote = await wallet.pollMeltQuote(msg.federationId, msg.quoteId);
+        const fedId = normalizeFederationId(msg.federationId);
+        const quoteId = String(msg.quoteId || '').trim();
+        if (!quoteId) throw new Error('Missing quoteId');
+        const quote = await wallet.pollMeltQuote(fedId, quoteId);
         touchActivity();
         sendResponse({ ok: true, quoteId: quote.quote_id, state: quote.state });
         return;
@@ -1612,7 +2146,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       if (msg?.type === 'popup_resetWallet') {
         await lockInMemory();
-        pendingSpentByNetwork.clear();
+        await clearPendingSpentStorage();
         const allStored = await chrome.storage.local.get(null);
         const ecashKeys = Object.keys(allStored).filter(
           (k) => k.startsWith('scrumple-ecash-') || k.startsWith('ecashActivity_'),
@@ -1670,10 +2204,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const current = await getState();
         const targetNet = VALID_NETWORKS.includes(msg.network) ? msg.network : current.network;
         const rpcUrl = validateRpcUrl(msg.rpcUrl);
-        const rpcCookie = (msg.rpcCookie || '').trim();
+        const existingCookie = current.networkConfigs[targetNet]?.rpcCookie || '';
+        const rpcCookie =
+          msg.rpcCookie === RPC_COOKIE_MASK || msg.rpcCookie === undefined
+            ? existingCookie
+            : String(msg.rpcCookie || '').trim();
         const prevUrl = current.networkConfigs[targetNet]?.rpcUrl || '';
         if (prevUrl !== rpcUrl) {
           pendingSpentByNetwork.delete(targetNet);
+          await persistPendingSpent();
         }
         const networkConfigs = {
           ...current.networkConfigs,
@@ -1739,12 +2278,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const parsed = await parseAddress(state.vaultAddress, state.network);
         const provider = getProvider(state);
         const items = await provider.getUtxos([parsed.addrHashHex]);
+        const pendingSpent = getPendingSpentSet(state.network);
         let spendable = 0n;
         let immature = 0n;
         let spendableCount = 0;
         let pendingCount = 0;
         for (const u of items) {
-          if (u.spentInMempool) {
+          if (u.spentInMempool || pendingSpent.has(outpointKey(u.outpoint))) {
             pendingCount += 1;
             continue;
           }
@@ -1775,8 +2315,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!state.rpcUrl) {
           throw new Error(`No Electrum / RPC URL configured for ${state.network}`);
         }
+        if (state.vaultAddress) {
+          const vaultParsed = await parseAddress(state.vaultAddress, state.network);
+          if (vaultParsed.addrHashHex.toLowerCase() !== String(state.vaultDescriptor.addr_hash_hex).toLowerCase()) {
+            throw new Error('Configured vault address does not match the stored multisig descriptor');
+          }
+        }
         const dest = await parseAddress(String(msg.to || '').trim(), state.network);
         const provider = getProvider(state);
+        const policy = await getChainPolicy(provider);
         const utxos = await provider.getUtxos([state.vaultDescriptor.addr_hash_hex]);
         const sendMax = Boolean(msg.sendMax);
         const amountGrains = sendMax ? 0n : parseXslInput(msg.amountXsl);
@@ -1787,6 +2334,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           toAddrHashHex: dest.addrHashHex,
           amountGrains,
           sendMax,
+          feeRatePerByte: policy.feeRatePerByte,
+          dustFloor: policy.dustFloor,
+          pendingOutpoints: getPendingSpentSet(state.network),
         });
         sendResponse({
           ok: true,
@@ -1809,7 +2359,29 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         } catch {
           throw new Error('Invalid PartialTx JSON');
         }
-        const res = await signPartialTx(parsed, {
+        const validated = await validatePartialTx(parsed);
+        const { outputs, totalOut } = await describeApprovalOutputs(state.network, validated.outputs);
+        const totalIn = validated.spent_inputs.reduce(
+          (acc, si) => acc + BigInt(si.utxo.output.amount),
+          0n,
+        );
+        const decision = await promptUserApproval({
+          kind: 'SIGN_MULTISIG',
+          origin: 'Scrumple Multisig Vault',
+          network: state.network,
+          address: state.address,
+          to: outputs[0]?.address || '',
+          amountXsl: formatXsl(totalOut),
+          feeXsl: formatXsl(totalIn - totalOut),
+          totalXsl: formatXsl(totalIn),
+          outputs,
+        });
+        if (!decision?.approved) {
+          sendResponse({ ok: false, error: 'Signing cancelled' });
+          return;
+        }
+        if (!unlockedSecretKey) throw new Error('Wallet was locked while waiting for approval.');
+        const res = await signPartialTx(validated, {
           pubkeyHex: state.publicKeyHex,
           secretKeyHex: bytesToHex(unlockedSecretKey),
         });
@@ -1833,8 +2405,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         } catch {
           throw new Error('Both inputs must be valid PartialTx JSON');
         }
-        const merged = mergePartialTxs(base, incoming);
-        const validated = validatePartialTx(merged);
+        const merged = await mergePartialTxs(base, incoming);
+        const validated = await validatePartialTx(merged);
         sendResponse({
           ok: true,
           partialJson: JSON.stringify(validated, null, 2),
@@ -1853,6 +2425,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           throw new Error('Invalid PartialTx JSON');
         }
         const finalized = await finalizePartialTx(parsed);
+        const { outputs, totalOut } = await describeApprovalOutputs(state.network, finalized.outputs);
         if (msg.broadcast) {
           if (!state.rpcUrl) {
             throw new Error(`No Electrum / RPC URL configured for ${state.network}`);
@@ -1861,10 +2434,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             kind: 'SEND',
             origin: 'Scrumple Multisig Vault',
             network: state.network,
-            to: state.vaultAddress || 'v2 multisig spend',
-            amountXsl: `${finalized.signatureCount}-of-${finalized.threshold} verified`,
+            to: outputs[0]?.address || state.vaultAddress || 'v2 multisig spend',
+            amountXsl: formatXsl(totalOut),
             feeXsl: formatXsl(finalized.feeGrains),
-            totalXsl: `${finalized.sizeBytes} bytes`,
+            totalXsl: formatXsl(finalized.totalInGrains),
+            outputs,
+            signatureCount: finalized.signatureCount,
+            threshold: finalized.threshold,
             sendMax: false,
           });
           if (!decision?.approved) {
@@ -1872,15 +2448,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             return;
           }
           const provider = getProvider(state);
-          const br = await provider.broadcastTransaction(finalized.txHex, { fastFluff: true });
-          sendResponse({
-            ok: true,
-            broadcasted: true,
-            txid: (typeof br === 'string' ? br : br?.txid) || finalized.txid,
-            feeXsl: formatXsl(finalized.feeGrains),
-            sizeBytes: finalized.sizeBytes,
-          });
-          return;
+          const spentKeys = finalized.spentOutpoints.map((p) => outpointKey(p));
+          await addPendingSpent(state.network, spentKeys);
+          let broadcasted = false;
+          try {
+            const br = await provider.broadcastTransaction(finalized.txHex, { fastFluff: true });
+            broadcasted = true;
+            sendResponse({
+              ok: true,
+              broadcasted: true,
+              txid: (typeof br === 'string' ? br : br?.txid) || finalized.txid,
+              feeXsl: formatXsl(finalized.feeGrains),
+              sizeBytes: finalized.sizeBytes,
+            });
+            return;
+          } finally {
+            if (!broadcasted) await removePendingSpent(state.network, spentKeys);
+          }
         }
         sendResponse({
           ok: true,
